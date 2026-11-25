@@ -1,3 +1,4 @@
+import { anividFilterVariables, type FilterSelection } from "../filter.js";
 import { SERVER_ORIGIN } from "../../../core/config.js";
 import { Logger } from "../../../core/logger.js";
 import { proxifySource } from "../../../core/proxy.js";
@@ -371,6 +372,10 @@ export class Anivid {
   static seasonal(page = 1) {
     const { season, seasonYear } = this.currentSeason();
     return this.browse({ sort: ["POPULARITY_DESC"], season, seasonYear }, page);
+  }
+  /** Advanced browse (see ../filter.ts). */
+  static filter(sel: FilterSelection, page = 1) {
+    return this.browse(anividFilterVariables(sel), page);
   }
   static genreSearch(genre: string, page = 1) {
     if (!genre)

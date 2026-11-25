@@ -1,3 +1,5 @@
+import { filterRoutes } from "../filter-routes.js";
+import { ANIKOTO_FILTER_OPTIONS } from "../filter.js";
 import { Elysia } from "elysia";
 import { Cache } from "../../../core/cache.js";
 import { Anikoto } from "./anikoto.js";
@@ -208,6 +210,9 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     }
     return { results };
   })
+
+  // ─── Advanced filter (genre/type/status/season/year/language/sort) ───────
+  .use(filterRoutes("anikoto", ANIKOTO_FILTER_OPTIONS, (sel, page) => Anikoto.filter(sel, page)))
 
   // ─── By Genre ──────────────────────────────────────────────────────────────
   .get("/genre/:genre", async ({ params: { genre }, query: qs }) => {

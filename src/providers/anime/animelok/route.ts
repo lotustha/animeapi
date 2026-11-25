@@ -1,3 +1,5 @@
+import { filterRoutes } from "../filter-routes.js";
+import { ANIKOTO_FILTER_OPTIONS } from "../filter.js";
 import { Elysia } from "elysia";
 import { Cache } from "../../../core/cache.js";
 import { Anikoto } from "../anikoto/anikoto.js";
@@ -217,6 +219,8 @@ export const animelokRoutes = new Elysia({ prefix: "/animelok" })
     if (results && results.length > 0) Cache.set(key, JSON.stringify(results), 86400 * 30);
     return { results };
   })
+  // ─── Advanced filter — alias of anikoto (shares the anikoto: cache ns) ───
+  .use(filterRoutes("anikoto", ANIKOTO_FILTER_OPTIONS, (sel, page) => Anikoto.filter(sel, page)))
   .get("/genre/:genre", async ({ params: { genre }, query: qs }) => {
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:genre:${genre}:${page}`;

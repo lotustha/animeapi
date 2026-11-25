@@ -1,3 +1,4 @@
+import { anikotoFilterPath, type FilterSelection } from "../filter.js";
 import * as cheerio from "cheerio";
 import { Logger } from "../../../core/logger.js";
 import { anikoto as anikotoOrigin, ANIKOTO_MIRRORS } from "../../origins.js";
@@ -208,6 +209,14 @@ export class Anikoto {
     return this.scrapeCardPage(
       `${this.baseUrl}/filter?keyword=${encodeURIComponent(query)}&page=${page}`,
     );
+  }
+
+  /** Advanced browse via the site's /filter page (see ../filter.ts). */
+  static async filter(
+    sel: FilterSelection,
+    page = 1,
+  ): Promise<AnikotoPagedResult<AnikotoSearchItem>> {
+    return this.scrapeCardPage(`${this.baseUrl}${anikotoFilterPath(sel, page)}`);
   }
 
   static async recentlyUpdated(page = 1): Promise<AnikotoPagedResult<AnikotoSearchItem>> {

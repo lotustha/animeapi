@@ -1,3 +1,5 @@
+import { filterRoutes } from "../filter-routes.js";
+import { ANIVID_FILTER_OPTIONS } from "../filter.js";
 import { Elysia } from "elysia";
 import { Cache } from "../../../core/cache.js";
 import { Anivid } from "./anivid.js";
@@ -265,6 +267,9 @@ export const anividRoutes = new Elysia({ prefix: "/anivid" })
     }
     return { results };
   })
+
+  // ─── Advanced filter (AniList browse) ─────────────────────────────────────
+  .use(filterRoutes("anivid:v1", ANIVID_FILTER_OPTIONS, (sel, page) => Anivid.filter(sel, page)))
 
   // ─── By Genre ──────────────────────────────────────────────────────────────
   .get("/genre/:genre", async ({ params: { genre }, query: qs }) => {

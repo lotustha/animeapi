@@ -1,7 +1,7 @@
 import { Logger } from "../../../core/logger.js";
 import { proxifySource } from "../../../core/proxy.js";
 import { inc } from "../../../core/counters.js";
-import { checkDelivery, routeFor } from "./delivers.js";
+import { checkDelivery, checkKey, routeFor } from "./delivers.js";
 import type {
   DramaInfo,
   DramaSource,
@@ -266,6 +266,24 @@ export class Dramatip {
    * through the proxy.
    */
   private static async deliverable(
+    play: Playable,
+    origin: Record<string, string>,
+    slug: string,
+    episode: number,
+  ): Promise<Record<string, string> | undefined | false> {
+    const sendWith = await this.reachable(play, origin, slug, episode);
+    if (sendWith === false || !play.isM3U8) return sendWith;
+    // The playlist loads; an encrypted one also needs its key (delivers.ts).
+    if ((await checkKey(play.url, sendWith ?? {})) === "no") {
+      inc("dramatip.refused.key");
+      Logger.warn(`dramatip: key refused for ${slug} ep ${episode} (${new URL(play.url).host})`);
+      return false;
+    }
+    return sendWith;
+  }
+
+  /** Whether the link's host answers, and what it wants sent. */
+  private static async reachable(
     play: Playable,
     origin: Record<string, string>,
     slug: string,

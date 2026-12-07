@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, test } from "vitest";
 import { KNOWN_KEY, decrypt, keyInBundle } from "./crypto.js";
 import {
   appKey,
@@ -249,5 +249,104 @@ describe("dramatip delivery check", () => {
 
   test("a slow host is given the benefit of the doubt", async () => {
     expect(await routeFor("https://h/v.mp4", origin, answering(() => 504))).toEqual({ via: "direct" });
+  });
+});
+
+// ── the playlist's key ──────────────────────────────────────────────────────
+
+import { checkKey } from "./delivers.js";
+
+/** A host made of [pages]: url -> body (string | bytes) or a status number. */
+const serving = (pages: Record<string, string | Uint8Array | number>) => {
+  const asked: string[] = [];
+  const fetchImpl = async (url: string, _init: RequestInit) => {
+    asked.push(url);
+    const page = pages[url];
+    if (page === undefined) return new Response(null, { status: 404 });
+    if (typeof page === "number") return new Response("error", { status: page });
+    return new Response(page as BodyInit, { status: 200 });
+  };
+  return { fetchImpl, asked };
+};
+
+const KEY16 = new Uint8Array(16).fill(7);
+const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/v/720.m3u8\n";
+const keyed = (uri: string) =>
+  `#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="${uri}",IV=0x00\n#EXTINF:5,\nseg0.ts\n`;
+
+describe("dramatip key check", () => {
+  test("a playlist with no key needs none", async () => {
+    const { fetchImpl } = serving({ "https://h/a.m3u8": "#EXTM3U\n#EXTINF:5,\nseg0.ts\n" });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("yes");
+  });
+
+  test("METHOD=NONE is not a key", async () => {
+    const { fetchImpl } = serving({ "https://h/a.m3u8": "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg0.ts\n" });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("yes");
+  });
+
+  test("a sixteen-byte key is a key, found through the master playlist", async () => {
+    const { fetchImpl, asked } = serving({
+      "https://h/a.m3u8": master,
+      "https://h/v/720.m3u8": keyed("/k?t=1"),
+      "https://h/k?t=1": KEY16,
+    });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("yes");
+    expect(asked).toEqual(["https://h/a.m3u8", "https://h/v/720.m3u8", "https://h/k?t=1"]);
+  });
+
+  test("a refused key is no stream, however well the playlist loads", async () => {
+    const { fetchImpl } = serving({ "https://h/a.m3u8": keyed("https://h/k"), "https://h/k": 403 });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("no");
+  });
+
+  test("a 200 that is not sixteen bytes is an error page, not a key", async () => {
+    const { fetchImpl } = serving({
+      "https://h/a.m3u8": keyed("https://h/k"),
+      "https://h/k": '{"code":400,"msg":"Encrypt token expired","data":{}}',
+    });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("no");
+  });
+
+  // Playlet through reelfren, 2026-12-07: the relay turns the app's "token
+  // expired" into a 502, which by itself would be no verdict.
+  test("a relay's 5xx is settled by asking the address it wraps", async () => {
+    const inner = "https://api2.app/verify?encrypt_token=1.2.3";
+    const wrapped = `https://relay/p?url=${encodeURIComponent(inner)}`;
+    const dead = serving({
+      "https://relay/a.m3u8": keyed(`/p?url=${encodeURIComponent(inner)}`),
+      [wrapped]: 502,
+      [inner]: '{"code":400,"msg":"Encrypt token expired","data":{}}',
+    });
+    expect(await checkKey("https://relay/a.m3u8", {}, dead.fetchImpl)).toBe("no");
+
+    const alive = serving({
+      "https://relay/a.m3u8": keyed(`/p?url=${encodeURIComponent(inner)}`),
+      [wrapped]: 502,
+      [inner]: KEY16,
+    });
+    expect(await checkKey("https://relay/a.m3u8", {}, alive.fetchImpl)).toBe("unknown");
+  });
+
+  test("a key host that is merely down is given the benefit of the doubt", async () => {
+    const { fetchImpl } = serving({ "https://h/a.m3u8": keyed("https://h/k"), "https://h/k": 503 });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("unknown");
+  });
+
+  test("a playlist that will not load is no verdict about its key", async () => {
+    const { fetchImpl } = serving({ "https://h/a.m3u8": 500 });
+    expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("unknown");
+    const html = serving({ "https://h/a.m3u8": "<html>not a playlist</html>" });
+    expect(await checkKey("https://h/a.m3u8", {}, html.fetchImpl)).toBe("unknown");
+  });
+
+  test("sends the headers the host wants", async () => {
+    const seen: Array<Record<string, string>> = [];
+    const fetchImpl = async (url: string, init: RequestInit) => {
+      seen.push((init.headers ?? {}) as Record<string, string>);
+      return new Response(url.endsWith("/k") ? KEY16 : keyed("https://h/k"), { status: 200 });
+    };
+    await checkKey("https://h/a.m3u8", { Referer: "https://dramatip.net/" }, fetchImpl);
+    expect(seen.every((h) => h.Referer === "https://dramatip.net/")).toBe(true);
   });
 });

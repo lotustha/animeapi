@@ -36,6 +36,9 @@ export async function getVidmolySource(embedUrl: string): Promise<VidmolySource 
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         Referer: `${new URL(embedUrl).origin}/`,
       },
+      // Bounded for the same reason as fetchVariants: awaited inline by
+      // anizen's single-flight streams().
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return null;
     const html = await res.text();

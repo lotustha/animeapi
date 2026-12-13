@@ -76,7 +76,13 @@ export async function fetchVariants(
   headers: Record<string, string> = {},
 ): Promise<HlsVariant[]> {
   try {
-    const res = await fetch(masterUrl, { headers: { "User-Agent": USER_AGENT, ...headers } });
+    // Bounded: callers (anizen's single-flight streams() among them) await
+    // this inline, so a stalled CDN socket must not hang the whole response.
+    // A miss only drops the quality list.
+    const res = await fetch(masterUrl, {
+      headers: { "User-Agent": USER_AGENT, ...headers },
+      signal: AbortSignal.timeout(5_000),
+    });
     if (!res.ok) return [];
     return parseMasterPlaylist(await res.text(), masterUrl);
   } catch (err) {

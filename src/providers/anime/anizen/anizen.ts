@@ -63,7 +63,10 @@ export class Anizen {
 
   private static async getJson<T = any>(path: string): Promise<T | null> {
     try {
-      const res = await fetch(`${this.api}${path}`, { headers: this.headers() });
+      const res = await fetch(`${this.api}${path}`, {
+        headers: this.headers(),
+        signal: AbortSignal.timeout(this.OWN_HOST_TIMEOUT_MS),
+      });
       if (!res.ok) return null;
       const text = this.rewriteHosts(await res.text());
       return JSON.parse(text) as T;
@@ -86,6 +89,7 @@ export class Anizen {
           "Accept-Language": "en-US,en;q=0.9",
           Referer: `${this.site}/`,
         },
+        signal: AbortSignal.timeout(this.OWN_HOST_TIMEOUT_MS),
       });
       if (!res.ok) return null;
       return await res.text();
@@ -578,12 +582,15 @@ export class Anizen {
   //    to the next mirror. Not applied to /resolve -- that is anizen's own
   //    host, and tripping it would take down every anizen watch.
   //  - 5s timeouts on player hosts (healthy ones answer in under a second),
-  //    10s on /resolve (was unbounded)
+  //    10s on /resolve, getJson/getHtml (/api/stream) and the vidmoly
+  //    embed, 5s on the HLS-variant fetch in scraper/. Every fetch the walk
+  //    makes must be bounded: with single-flight, one stalled socket would
+  //    otherwise hang every caller joined to that walk, not just its opener.
   private static streamsInflight = new Map<string, Promise<AnizenStreamResponse>>();
   private static hostDownUntil = new Map<string, number>();
   private static readonly HOST_COOLDOWN_MS = 60_000;
   private static readonly PLAYER_TIMEOUT_MS = 5_000;
-  private static readonly RESOLVE_TIMEOUT_MS = 10_000;
+  private static readonly OWN_HOST_TIMEOUT_MS = 10_000;
 
   private static hostDown(url: string): boolean {
     try {
@@ -667,7 +674,7 @@ export class Anizen {
       // 1. /resolve → inner iframe URL + mirror list
       const resolveRes = await fetch(`${playerUrl}/resolve`, {
         headers: this.resolveHeaders(playerUrl),
-        signal: AbortSignal.timeout(this.RESOLVE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(this.OWN_HOST_TIMEOUT_MS),
       });
       if (!resolveRes.ok) return null;
       const resolveJson = (await resolveRes.json()) as {

@@ -568,6 +568,44 @@ export class Anizen {
 
   private static readonly PLAYER_MIRROR_HOSTS = ["megaplay.buzz", "vidwish.live", "vidtube.site"];
 
+  // Load guards (2026-12-13), same as Anikoto's: these player hosts were
+  // timing out / answering 429, and every watch call walked every mirror
+  // candidate sequentially with no fetch timeout at all (8-13s per call).
+  //  - single-flight: identical concurrent streams() calls share one walk
+  //    (no TTL, so no stale signed URLs are ever served)
+  //  - per-host breaker on the inner player hosts: after a timeout / 429 /
+  //    5xx, skip that host for 60s so the candidate loop moves straight on
+  //    to the next mirror. Not applied to /resolve -- that is anizen's own
+  //    host, and tripping it would take down every anizen watch.
+  //  - 5s timeouts on player hosts (healthy ones answer in under a second),
+  //    10s on /resolve (was unbounded)
+  private static streamsInflight = new Map<string, Promise<AnizenStreamResponse>>();
+  private static hostDownUntil = new Map<string, number>();
+  private static readonly HOST_COOLDOWN_MS = 60_000;
+  private static readonly PLAYER_TIMEOUT_MS = 5_000;
+  private static readonly RESOLVE_TIMEOUT_MS = 10_000;
+
+  private static hostDown(url: string): boolean {
+    try {
+      const host = new URL(url).host;
+      const until = this.hostDownUntil.get(host);
+      if (until === undefined) return false;
+      if (Date.now() < until) return true;
+      this.hostDownUntil.delete(host);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private static markHostDown(url: string): void {
+    try {
+      this.hostDownUntil.set(new URL(url).host, Date.now() + this.HOST_COOLDOWN_MS);
+    } catch {
+      /* unparsable url: nothing to mark */
+    }
+  }
+
   private static isPlayerUrl(url: string): boolean {
     return /^https?:\/\/[^/]*(?:aniapi|cdn|api)\.anizen\.[a-z]+\/player\//i.test(url);
   }
@@ -629,6 +667,7 @@ export class Anizen {
       // 1. /resolve → inner iframe URL + mirror list
       const resolveRes = await fetch(`${playerUrl}/resolve`, {
         headers: this.resolveHeaders(playerUrl),
+        signal: AbortSignal.timeout(this.RESOLVE_TIMEOUT_MS),
       });
       if (!resolveRes.ok) return null;
       const resolveJson = (await resolveRes.json()) as {
@@ -684,11 +723,16 @@ export class Anizen {
     intro?: { start: number; end: number };
     outro?: { start: number; end: number };
   } | null> {
+    if (this.hostDown(innerUrl)) return null;
     try {
       const pageRes = await fetch(innerUrl, {
         headers: { "User-Agent": USER_AGENT, Referer: `${this.site}/` },
+        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
       });
-      if (!pageRes.ok) return null;
+      if (!pageRes.ok) {
+        if (pageRes.status === 429 || pageRes.status >= 500) this.markHostDown(innerUrl);
+        return null;
+      }
       const pageHtml = await pageRes.text();
       const idMatch =
         /data-id\s*=\s*"(\d+)"/i.exec(pageHtml) ||
@@ -703,8 +747,12 @@ export class Anizen {
           Referer: innerUrl,
           "X-Requested-With": "XMLHttpRequest",
         },
+        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
       });
-      if (!srcRes.ok) return null;
+      if (!srcRes.ok) {
+        if (srcRes.status === 429 || srcRes.status >= 500) this.markHostDown(innerUrl);
+        return null;
+      }
       const data = (await srcRes.json()) as any;
       const file: string | undefined = data?.sources?.file;
       if (!file) return null;
@@ -729,7 +777,10 @@ export class Anizen {
           : undefined;
 
       return { m3u8: file, referer: `${origin}/`, subtitles, intro, outro };
-    } catch {
+    } catch (err) {
+      // A bad payload (SyntaxError) is per-episode; anything else (timeout,
+      // network) means the host itself is struggling.
+      if ((err as any)?.name !== "SyntaxError") this.markHostDown(innerUrl);
       return null;
     }
   }
@@ -880,7 +931,23 @@ export class Anizen {
     };
   }
 
-  static async streams(episodeId: string, type?: AnizenTypeParam): Promise<AnizenStreamResponse> {
+  static streams(episodeId: string, type?: AnizenTypeParam): Promise<AnizenStreamResponse> {
+    // Keyed on the normalized type: the walk only depends on it, so
+    // softsub/hardsub/omitted share one in-flight call.
+    const key = `${this.normalizeType(type)}|${episodeId}`;
+    const pending = this.streamsInflight.get(key);
+    if (pending) return pending;
+    const run = this.streamsUncached(episodeId, type).finally(() => {
+      this.streamsInflight.delete(key);
+    });
+    this.streamsInflight.set(key, run);
+    return run;
+  }
+
+  private static async streamsUncached(
+    episodeId: string,
+    type?: AnizenTypeParam,
+  ): Promise<AnizenStreamResponse> {
     const parsed = this.parseEpisodeId(episodeId);
     if (!parsed) return { isDub: false, results: [] };
     const t = this.normalizeType(type);

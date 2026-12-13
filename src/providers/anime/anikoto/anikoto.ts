@@ -27,6 +27,41 @@ import type {
 export class Anikoto {
   private static baseUrl = anikotoOrigin;
 
+  // Load guards (2026-12-13). Player hosts (megaplay/vidwish) were timing out
+  // or answering 429, and every watch call still walked every server through
+  // two 10s fetches plus a mirror retry -- 30s+ per call, ~200 timeouts a
+  // minute, while aninexus gave up at 8s and retried. That pinned this
+  // process at 100% CPU with a 137-deep accept backlog.
+  //  - single-flight: identical concurrent streams() calls share one walk
+  //    (no TTL, so no stale signed URLs are ever served)
+  //  - per-host breaker: after a timeout / 429 / 5xx, skip that host for 60s
+  //  - 5s timeouts on player hosts (healthy ones answer in under a second)
+  private static streamsInflight = new Map<string, Promise<any>>();
+  private static hostDownUntil = new Map<string, number>();
+  private static readonly HOST_COOLDOWN_MS = 60_000;
+  private static readonly PLAYER_TIMEOUT_MS = 5_000;
+
+  private static hostDown(url: string): boolean {
+    try {
+      const host = new URL(url).host;
+      const until = this.hostDownUntil.get(host);
+      if (until === undefined) return false;
+      if (Date.now() < until) return true;
+      this.hostDownUntil.delete(host);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  private static markHostDown(url: string): void {
+    try {
+      this.hostDownUntil.set(new URL(url).host, Date.now() + this.HOST_COOLDOWN_MS);
+    } catch {
+      /* unparsable url: nothing to mark */
+    }
+  }
+
   // Mirror failover: tries each domain in ANIKOTO_MIRRORS until one returns a
   // successful response. The VPS IP gets blocked intermittently on individual
   // domains; rotating across all five keeps streams alive. Falls back to the
@@ -728,14 +763,17 @@ export class Anikoto {
   }
 
   private static async playerPageAlive(playerUrl: string): Promise<boolean> {
+    if (this.hostDown(playerUrl)) return false;
     try {
       // Player pages are on megaplay/vidwish, not anikoto mirrors — use direct fetch.
       const res = await fetch(playerUrl, {
         headers: { "User-Agent": USER_AGENT, Referer: `${this.baseUrl}/` },
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
       });
+      if (res.status === 429 || res.status >= 500) this.markHostDown(playerUrl);
       return res.ok;
     } catch {
+      this.markHostDown(playerUrl);
       return false;
     }
   }
@@ -830,6 +868,7 @@ export class Anikoto {
     intro?: [number, number];
     outro?: [number, number];
   } | null> {
+    if (this.hostDown(playerUrl)) return null;
     try {
       // megaplay.buzz and vidwish.live are mirror players. Scrape the data-id
       // off the player page, then call getSources on that SAME host (the id is
@@ -837,9 +876,12 @@ export class Anikoto {
       const origin = new URL(playerUrl).origin;
       const pageRes = await fetch(playerUrl, {
         headers: { "User-Agent": USER_AGENT, Referer: `${this.baseUrl}/` },
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
       });
-      if (!pageRes.ok) return null;
+      if (!pageRes.ok) {
+        if (pageRes.status === 429 || pageRes.status >= 500) this.markHostDown(playerUrl);
+        return null;
+      }
       const pageHtml = await pageRes.text();
       const fileId =
         /data-id\s*=\s*"(\d+)"/i.exec(pageHtml)?.[1] ||
@@ -852,9 +894,12 @@ export class Anikoto {
           Referer: playerUrl,
           "X-Requested-With": "XMLHttpRequest",
         },
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
       });
-      if (!srcRes.ok) return null;
+      if (!srcRes.ok) {
+        if (srcRes.status === 429 || srcRes.status >= 500) this.markHostDown(playerUrl);
+        return null;
+      }
       const data = (await srcRes.json()) as any;
 
       // Plaintext `sources` (older payloads) is still honoured; otherwise try
@@ -912,6 +957,9 @@ export class Anikoto {
         outro,
       };
     } catch (err) {
+      // A bad payload (SyntaxError) is per-episode; anything else (timeout,
+      // network) means the host itself is struggling.
+      if ((err as any)?.name !== "SyntaxError") this.markHostDown(playerUrl);
       Logger.error(`Anikoto resolvePlayer error for ${playerUrl}: ${String(err)}`);
       return null;
     }
@@ -966,7 +1014,21 @@ export class Anikoto {
 
   // ─── Public: Streams ─────────────────────────────────────────────────────────────
 
-  static async streams(episodeId: string, type?: "softsub" | "dub" | "hardsub"): Promise<any> {
+  static streams(episodeId: string, type?: "softsub" | "dub" | "hardsub"): Promise<any> {
+    const key = `${type ?? ""}|${episodeId}`;
+    const pending = this.streamsInflight.get(key);
+    if (pending) return pending;
+    const run = this.streamsUncached(episodeId, type).finally(() => {
+      this.streamsInflight.delete(key);
+    });
+    this.streamsInflight.set(key, run);
+    return run;
+  }
+
+  private static async streamsUncached(
+    episodeId: string,
+    type?: "softsub" | "dub" | "hardsub",
+  ): Promise<any> {
     try {
       let parsed = this.parseEpisodeId(episodeId);
       if (!parsed) return { isDub: false, results: [] };

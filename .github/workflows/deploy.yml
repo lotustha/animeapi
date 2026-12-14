@@ -32,5 +32,9 @@ jobs:
           # (untracked cache/ and .well-known/ are fine). handover.sh
           # replaces `pm2 restart`: a bridge process holds :3001 while pm2
           # restarts, so no request is refused or cut (see the script).
+          # BRIDGE_BOOT_WAIT: the script's default 30s for the bridge to
+          # answer /health timed out under load (2026-12-13) and the deploy
+          # failed without restarting anything. 180s still fits the 15m
+          # command_timeout: 180 + 125 + 125s worst case.
           script: |
-            cd /www/wwwroot/api.mugenstream.fun && git pull --ff-only origin main && bash scripts/deploy/handover.sh
+            cd /www/wwwroot/api.mugenstream.fun && git pull --ff-only origin main && BRIDGE_BOOT_WAIT=180 bash scripts/deploy/handover.sh

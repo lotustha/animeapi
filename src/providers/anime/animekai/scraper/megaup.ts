@@ -3,9 +3,14 @@ import { USER_AGENT } from "../../animepahe/scraper/index.js";
 export class MegaUp {
   private static apiBase = "https://enc-dec.app/api";
 
-  static async generateToken(n: string): Promise<string> {
+  // Bounded: an unbounded enc-dec.app call stalls every watch walk behind it.
+  static async generateToken(n: string, signal?: AbortSignal): Promise<string> {
     try {
-      const res = await fetch(`${this.apiBase}/enc-kai?text=${encodeURIComponent(n)}`);
+      const res = await fetch(`${this.apiBase}/enc-kai?text=${encodeURIComponent(n)}`, {
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+          : AbortSignal.timeout(10_000),
+      });
       const data = await res.json();
       return data.result;
     } catch (error: any) {

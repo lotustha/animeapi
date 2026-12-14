@@ -3,6 +3,7 @@ import { Logger } from "../../../core/logger.js";
 import { anikoto as anikotoOrigin, ANIKOTO_MIRRORS } from "../../origins.js";
 import { USER_AGENT } from "../animepahe/scraper/index.js";
 import { MegaUp } from "../animekai/scraper/megaup.js";
+import { megaplaySourceFiles } from "../megaplay.js";
 import { proxifyFetch } from "../../../core/proxy.js";
 import { isBlocked, isBlockedSlug } from "./blocklist.js";
 import type {
@@ -24,6 +25,19 @@ import type {
 // the same way the anizen provider does. The m3u8 CDN hard-checks
 // Referer: https://megaplay.buzz/, so that header is returned for the client
 // to inject (no server-side proxying).
+// One server's slot in a watch walk: its source entry plus the skip markers
+// it saw, kept apart so markers can be picked in upstream order afterwards.
+type ServerSlot = {
+  entry: AnikotoStreamSource;
+  rIntro?: [number, number];
+  rOutro?: [number, number];
+  srcIntro: [number, number];
+  srcOutro: [number, number];
+  // Set while the entry is only the provisional iframe: the raw player URL,
+  // re-pointed at assembly time in case its host was marked down meanwhile.
+  provisional?: string;
+};
+
 export class Anikoto {
   private static baseUrl = anikotoOrigin;
 
@@ -36,10 +50,105 @@ export class Anikoto {
   //    (no TTL, so no stale signed URLs are ever served)
   //  - per-host breaker: after a timeout / 429 / 5xx, skip that host for 60s
   //  - 5s timeouts on player hosts (healthy ones answer in under a second)
+  //
+  // Watch latency (2026-12-14). Under that load watch still took 11-60s,
+  // because nothing capped the request as a whole:
+  //  - fetchWithMirrorFailover gave each of the 5 mirrors 10s (it read a
+  //    `.timeout` field AbortSignal doesn't have), then made a final fetch with
+  //    NO timeout, and always started at the primary even when it was the
+  //    one failing. It also accepted any 200, so a mirror answering an empty
+  //    body ("Unexpected end of JSON input": ~38k getSource errors that
+  //    evening) failed the server instead of moving to the next mirror.
+  //  - servers were resolved one after another: 5 servers x (ajax + player
+  //    page + getSources [+ mirror player]) at up to 5-10s each.
+  //  - the enc-kai token call (enc-dec.app) had no timeout at all.
+  // Now:
+  //  - WATCH_DEADLINE_MS bounds the whole walk. When it fires, every in-flight
+  //    fetch is aborted and whatever is resolved so far is returned (a server
+  //    whose player hadn't resolved yet is served as its iframe). aninexus
+  //    abandons watch/ at 8s, so the deadline has to land before that.
+  //  - servers resolve in parallel, SERVER_CONCURRENCY at a time, results kept
+  //    in upstream order.
+  //  - mirror walk: last-good mirror first, mirrors in breaker cooldown last,
+  //    4s per attempt on the watch path, empty/non-JSON bodies skip to the
+  //    next mirror.
+  //  - the vrf token is deterministic per aniId, so it is memoized.
+  //  - complete, non-empty watch results are cached for RESULT_TTL_MS (30s if
+  //    any server fell back to an iframe). The m3u8 URLs are content-addressed
+  //    paths with no expiry/signature params, so a few minutes of reuse is
+  //    safe; truncated results are never cached.
+  //  - the breaker only trips on what a host does (network error, timeout,
+  //    429, 5xx) -- never on a parse error or a bug in our own code, and never
+  //    on our own deadline abort.
   private static streamsInflight = new Map<string, Promise<any>>();
+  private static streamsCache = new Map<string, { until: number; value: any }>();
+  private static tokenCache = new Map<string, string>();
   private static hostDownUntil = new Map<string, number>();
   private static readonly HOST_COOLDOWN_MS = 60_000;
   private static readonly PLAYER_TIMEOUT_MS = 5_000;
+  private static readonly MIRROR_TIMEOUT_MS = 4_000;
+  private static readonly WATCH_DEADLINE_MS = 7_000;
+  private static readonly SERVER_CONCURRENCY = 3;
+  private static readonly RESULT_TTL_MS = 5 * 60_000;
+  private static readonly DEGRADED_RESULT_TTL_MS = 30_000;
+  private static readonly RESULT_CACHE_MAX = 2_000;
+  private static readonly TOKEN_CACHE_MAX = 20_000;
+
+  /** A fetch signal bounded by `ms` and, when given, by the walk's deadline. */
+  private static sig(walk: AbortSignal | undefined, ms: number): AbortSignal {
+    return walk ? AbortSignal.any([walk, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+  }
+
+  /**
+   * Runs `work` against a deadline. On expiry the walk signal is aborted (so
+   * every fetch made with it stops) and this resolves without waiting for
+   * `work` to unwind. Returns true when `work` finished in time.
+   */
+  private static async withDeadline(
+    ms: number,
+    work: (walk: AbortSignal) => Promise<void>,
+  ): Promise<boolean> {
+    const ctrl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        ctrl.abort();
+        resolve();
+      }, ms);
+    });
+    try {
+      await Promise.race([
+        work(ctrl.signal).catch((err) => {
+          if (!ctrl.signal.aborted) Logger.error(`Anikoto walk error: ${String(err)}`);
+        }),
+        deadline,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    return !ctrl.signal.aborted;
+  }
+
+  /** Runs task(0..n-1) with at most `limit` in flight; stops starting new ones once `walk` aborts. */
+  private static async pool(
+    n: number,
+    limit: number,
+    walk: AbortSignal,
+    task: (i: number) => Promise<void>,
+  ): Promise<void> {
+    let next = 0;
+    const worker = async () => {
+      while (next < n && !walk.aborted) {
+        const i = next++;
+        try {
+          await task(i);
+        } catch (err) {
+          if (!walk.aborted) Logger.error(`Anikoto server task error: ${String(err)}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, n) }, worker));
+  }
 
   private static hostDown(url: string): boolean {
     try {
@@ -62,21 +171,35 @@ export class Anikoto {
     }
   }
 
-  // Mirror failover: tries each domain in ANIKOTO_MIRRORS until one returns a
-  // successful response. The VPS IP gets blocked intermittently on individual
-  // domains; rotating across all five keeps streams alive. Falls back to the
-  // primary baseUrl if all mirrors fail.
+  /** Last-good mirror first, then the rest; mirrors in breaker cooldown go last (never skipped outright). */
+  private static mirrorOrder(): string[] {
+    const all = [this.baseUrl, ...ANIKOTO_MIRRORS.filter((o) => o !== this.baseUrl)];
+    const up = all.filter((o) => !this.hostDown(o));
+    return [...up, ...all.filter((o) => !up.includes(o))];
+  }
+
+  /** Discard an unread body so its connection can be reused. */
+  private static discard(res: Response): void {
+    res.body?.cancel().catch(() => {});
+  }
+
+  // Mirror failover: tries each anikoto domain until one returns a successful
+  // response. The VPS IP gets blocked intermittently on individual domains;
+  // rotating across all five keeps streams alive. Throws when every mirror
+  // fails (callers all catch and return empty).
   private static async fetchWithMirrorFailover(
     path: string,
     init?: RequestInit,
+    walk?: AbortSignal,
+    timeoutMs = 10_000,
   ): Promise<Response> {
-    const timeout = (init?.signal as AbortSignal)?.timeout ?? 10000;
-    for (const origin of ANIKOTO_MIRRORS) {
+    let lastErr: unknown = null;
+    for (const origin of this.mirrorOrder()) {
+      if (walk?.aborted) break;
       try {
-        const url = `${origin}${path}`;
-        const res = await fetch(url, {
+        const res = await fetch(`${origin}${path}`, {
           ...init,
-          signal: AbortSignal.timeout(timeout),
+          signal: this.sig(walk, timeoutMs),
         });
         if (res.ok) {
           // Update baseUrl to the working mirror for subsequent requests in
@@ -84,12 +207,68 @@ export class Anikoto {
           this.baseUrl = origin;
           return res;
         }
-      } catch {
-        // Network error or timeout — try next mirror.
+        if (res.status === 429 || res.status >= 500) this.markHostDown(origin);
+        this.discard(res);
+        lastErr = new Error(`HTTP ${res.status} from ${origin}`);
+      } catch (err) {
+        // Network error or timeout — try next mirror. Our own deadline abort
+        // says nothing about the mirror, so it doesn't trip the breaker.
+        if (!walk?.aborted) this.markHostDown(origin);
+        lastErr = err;
       }
     }
-    // All mirrors failed — fall back to primary with original signal.
-    return fetch(`${anikotoOrigin}${path}`, init);
+    throw lastErr ?? new Error(`Anikoto: every mirror failed for ${path}`);
+  }
+
+  // Watch-path ajax: like fetchWithMirrorFailover, but a mirror only "works"
+  // if its body parses as JSON. Under load some mirrors answer 200 with an
+  // empty body; that used to fail the whole server instead of moving on.
+  private static async ajaxJson(
+    path: string,
+    headers: Record<string, string>,
+    walk?: AbortSignal,
+  ): Promise<any> {
+    let lastErr: unknown = null;
+    for (const origin of this.mirrorOrder()) {
+      if (walk?.aborted) break;
+      let body: string;
+      try {
+        const res = await fetch(`${origin}${path}`, {
+          headers,
+          signal: this.sig(walk, this.MIRROR_TIMEOUT_MS),
+        });
+        if (!res.ok) {
+          if (res.status === 429 || res.status >= 500) this.markHostDown(origin);
+          this.discard(res);
+          lastErr = new Error(`HTTP ${res.status} from ${origin}`);
+          continue;
+        }
+        body = await res.text();
+      } catch (err) {
+        if (!walk?.aborted) this.markHostDown(origin);
+        lastErr = err;
+        continue;
+      }
+      try {
+        const data = JSON.parse(body);
+        this.baseUrl = origin;
+        return data;
+      } catch (err) {
+        lastErr = err; // empty / non-JSON 200: try the next mirror
+      }
+    }
+    throw lastErr ?? new Error(`Anikoto: every mirror failed for ${path}`);
+  }
+
+  /** enc-kai vrf for an aniId. Deterministic (same input → same token), so memoized. */
+  private static async vrfFor(aniId: string, walk?: AbortSignal): Promise<string> {
+    const hit = this.tokenCache.get(aniId);
+    if (hit) return hit;
+    const vrf = await MegaUp.generateToken(aniId, walk);
+    if (typeof vrf !== "string" || !vrf) throw new Error(`Anikoto: no vrf token for ${aniId}`);
+    if (this.tokenCache.size >= this.TOKEN_CACHE_MAX) this.tokenCache.clear();
+    this.tokenCache.set(aniId, vrf);
+    return vrf;
   }
 
   private static headers(): Record<string, string> {
@@ -588,7 +767,7 @@ export class Anikoto {
     aniId: string,
     slug: string,
   ): Promise<{ episodes: AnikotoEpisode[]; malId?: string }> {
-    const vrf = await MegaUp.generateToken(aniId);
+    const vrf = await this.vrfFor(aniId);
     const path = `/ajax/episode/list/${aniId}?vrf=${encodeURIComponent(vrf)}`;
     const res = await this.fetchWithMirrorFailover(path, {
       headers: this.ajaxHeaders(`${this.baseUrl}/watch/${slug}`),
@@ -643,24 +822,26 @@ export class Anikoto {
     return { slug, ep: 1, aniId: "" };
   }
 
-  /** Re-fetch the episode list (fresh vrf) and return the episode's data-ids token. */
+  /** Re-fetch the episode list and return the episode's data-ids token. */
   private static async getEpisodeServersToken(
     slug: string,
     aniId: string,
     ep: number,
+    walk?: AbortSignal,
   ): Promise<string | null> {
     try {
-      const vrf = await MegaUp.generateToken(aniId);
+      const vrf = await this.vrfFor(aniId, walk);
       const path = `/ajax/episode/list/${aniId}?vrf=${encodeURIComponent(vrf)}`;
-      const res = await this.fetchWithMirrorFailover(path, {
-        headers: this.ajaxHeaders(`${this.baseUrl}/watch/${slug}`),
-      });
-      const data = await res.json();
+      const data = await this.ajaxJson(
+        path,
+        this.ajaxHeaders(`${this.baseUrl}/watch/${slug}`),
+        walk,
+      );
       const $ = cheerio.load(typeof data?.result === "string" ? data.result : "");
       const a = $(`a[data-num="${ep}"]`).first();
       return a.attr("data-ids") || null;
     } catch (err) {
-      Logger.error(`Anikoto getEpisodeServersToken error: ${String(err)}`);
+      if (!walk?.aborted) Logger.error(`Anikoto getEpisodeServersToken error: ${String(err)}`);
       return null;
     }
   }
@@ -670,10 +851,10 @@ export class Anikoto {
   private static async fetchServerList(
     serversToken: string,
     referer: string,
+    walk?: AbortSignal,
   ): Promise<{ type: string; name: string; linkId: string }[]> {
     const path = `/ajax/server/list?servers=${encodeURIComponent(serversToken)}`;
-    const res = await this.fetchWithMirrorFailover(path, { headers: this.ajaxHeaders(referer) });
-    const data = await res.json();
+    const data = await this.ajaxJson(path, this.ajaxHeaders(referer), walk);
     const $ = cheerio.load(typeof data?.result === "string" ? data.result : "");
     const servers: { type: string; name: string; linkId: string }[] = [];
     $(".servers .type[data-type]").each((_, block) => {
@@ -725,13 +906,14 @@ export class Anikoto {
   private static async getSource(
     linkId: string,
     referer: string,
+    walk?: AbortSignal,
   ): Promise<{ url: string; intro: [number, number]; outro: [number, number] } | null> {
     try {
-      const res = await this.fetchWithMirrorFailover(`/ajax/server?get=${encodeURIComponent(linkId)}`, {
-        headers: this.ajaxHeaders(referer),
-        signal: AbortSignal.timeout(10000),
-      });
-      const data = await res.json();
+      const data = await this.ajaxJson(
+        `/ajax/server?get=${encodeURIComponent(linkId)}`,
+        this.ajaxHeaders(referer),
+        walk,
+      );
       const url = data?.result?.url;
       if (!url) return null;
       const skip = data?.result?.skip_data ?? {};
@@ -743,7 +925,7 @@ export class Anikoto {
         outro: [this.toInt(outro[0]), this.toInt(outro[1])],
       };
     } catch (err) {
-      Logger.error(`Anikoto getSource error: ${String(err)}`);
+      if (!walk?.aborted) Logger.error(`Anikoto getSource error: ${String(err)}`);
       return null;
     }
   }
@@ -762,157 +944,97 @@ export class Anikoto {
     return null;
   }
 
-  private static async playerPageAlive(playerUrl: string): Promise<boolean> {
-    if (this.hostDown(playerUrl)) return false;
+  /**
+   * GET a player-host URL and read its body. This is the only place the
+   * player-host breaker trips: on a network error or timeout, 429 or 5xx --
+   * what the host did. Not on parse errors or bugs further down, and not on
+   * our own deadline abort. Returns null on any failure.
+   */
+  private static async playerGet(
+    url: string,
+    headers: Record<string, string>,
+    walk?: AbortSignal,
+  ): Promise<string | null> {
+    if (this.hostDown(url)) return null;
     try {
-      // Player pages are on megaplay/vidwish, not anikoto mirrors — use direct fetch.
-      const res = await fetch(playerUrl, {
-        headers: { "User-Agent": USER_AGENT, Referer: `${this.baseUrl}/` },
-        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
-      });
-      if (res.status === 429 || res.status >= 500) this.markHostDown(playerUrl);
-      return res.ok;
+      const res = await fetch(url, { headers, signal: this.sig(walk, this.PLAYER_TIMEOUT_MS) });
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) this.markHostDown(url);
+        this.discard(res);
+        return null;
+      }
+      return await res.text();
     } catch {
-      this.markHostDown(playerUrl);
-      return false;
+      if (!walk?.aborted) this.markHostDown(url);
+      return null;
     }
+  }
+
+  private static async playerPageAlive(playerUrl: string, walk?: AbortSignal): Promise<boolean> {
+    // Player pages are on megaplay/vidwish, not anikoto mirrors — direct fetch.
+    const body = await this.playerGet(
+      playerUrl,
+      { "User-Agent": USER_AGENT, Referer: `${this.baseUrl}/` },
+      walk,
+    );
+    return body !== null;
   }
 
   /** For embeddable player pages, return a URL on a host that's actually up. */
-  private static async liveEmbedUrl(playerUrl: string): Promise<string> {
+  private static async liveEmbedUrl(playerUrl: string, walk?: AbortSignal): Promise<string> {
     const mirror = this.mirrorPlayerUrl(playerUrl);
     if (!mirror) return playerUrl;
-    if (await this.playerPageAlive(playerUrl)) return playerUrl;
-    if (await this.playerPageAlive(mirror)) return mirror;
+    if (await this.playerPageAlive(playerUrl, walk)) return playerUrl;
+    if (await this.playerPageAlive(mirror, walk)) return mirror;
     return playerUrl;
   }
 
-  /**
-   * Decrypt megaplay.buzz `enc` blob locally using AES-256-CBC.
-   * Key/IV/padding extracted from e1-player.min.js (v1.8.112) on 2026-10-08.
-   * Replaces the broken enc-dec.app third-party service.
-   */
-  private static readonly MEGAPLAY_KEY = "i?LMTAx0Q6,:}50U";
-  private static readonly MEGAPLAY_IV = "W0;27ToaUpl_P%'c";
-
-  private static padKey(str: string, len: number): Uint8Array {
-    const encoded = new TextEncoder().encode(String(str));
-    const result = new Uint8Array(len);
-    result.set(encoded.subarray(0, Math.min(len, encoded.length)));
-    return result;
+  /** Best embed URL without a network call: the mirror when the breaker says the host is down. */
+  private static quickEmbedUrl(playerUrl: string): string {
+    const mirror = this.mirrorPlayerUrl(playerUrl);
+    return mirror && this.hostDown(playerUrl) && !this.hostDown(mirror) ? mirror : playerUrl;
   }
 
-  private static base64UrlDecode(input: string): Uint8Array {
-    let b64 = String(input).replace(/-/g, "+").replace(/_/g, "/");
-    const pad = b64.length % 4;
-    if (pad) b64 += "====".slice(pad);
-    const binary = atob(b64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes;
-  }
-
-  private static async decryptMegaplayEnc(enc: string): Promise<{ file: string }[] | null> {
-    try {
-      // Try local AES-256-CBC decryption first (extracted from megaplay player)
-      const keyBytes = this.padKey(this.MEGAPLAY_KEY, 32);
-      const ivBytes = this.padKey(this.MEGAPLAY_IV, 16);
-      const encBytes = this.base64UrlDecode(enc);
-
-      // Use Web Crypto API (available in Bun and modern Node)
-      const cryptoKey = await crypto.subtle.importKey(
-        "raw",
-        keyBytes,
-        { name: "AES-CBC" },
-        false,
-        ["decrypt"],
-      );
-      const decrypted = await crypto.subtle.decrypt(
-        { name: "AES-CBC", iv: ivBytes },
-        cryptoKey,
-        encBytes,
-      );
-      const json = new TextDecoder().decode(decrypted);
-      const parsed = JSON.parse(json);
-
-      // Handle both { file: "..." } and { sources: [{ file: "..." }] } shapes
-      if (typeof parsed?.file === "string") return [{ file: parsed.file }];
-      if (Array.isArray(parsed?.sources)) {
-        return parsed.sources.filter((s: any) => typeof s?.file === "string");
-      }
-      return null;
-    } catch (err) {
-      Logger.error(`Anikoto local AES decrypt failed: ${String(err)}`);
-      // Fall back to enc-dec.app if local decryption fails (e.g. key rotation)
-      try {
-        const res = await fetch("https://enc-dec.app/api/dec-mega", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: enc, agent: USER_AGENT }),
-          signal: AbortSignal.timeout(10000),
-        });
-        const data = (await res.json()) as { result?: any };
-        const sources = data?.result?.sources;
-        if (!Array.isArray(sources)) return null;
-        return sources.filter((s: any) => typeof s?.file === "string");
-      } catch {
-        return null;
-      }
-    }
-  }
-
-  private static async resolvePlayer(playerUrl: string): Promise<{
+  private static async resolvePlayer(playerUrl: string, walk?: AbortSignal): Promise<{
     m3u8: string;
     referer: string;
     subtitles: { url?: string; lang?: string; type?: string }[];
     intro?: [number, number];
     outro?: [number, number];
   } | null> {
-    if (this.hostDown(playerUrl)) return null;
     try {
       // megaplay.buzz and vidwish.live are mirror players. Scrape the data-id
       // off the player page, then call getSources on that SAME host (the id is
       // host-specific). The serving CDN checks Referer against the player host.
       const origin = new URL(playerUrl).origin;
-      const pageRes = await fetch(playerUrl, {
-        headers: { "User-Agent": USER_AGENT, Referer: `${this.baseUrl}/` },
-        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
-      });
-      if (!pageRes.ok) {
-        if (pageRes.status === 429 || pageRes.status >= 500) this.markHostDown(playerUrl);
-        return null;
-      }
-      const pageHtml = await pageRes.text();
+      const pageHtml = await this.playerGet(
+        playerUrl,
+        { "User-Agent": USER_AGENT, Referer: `${this.baseUrl}/` },
+        walk,
+      );
+      if (pageHtml === null) return null;
       const fileId =
         /data-id\s*=\s*"(\d+)"/i.exec(pageHtml)?.[1] ||
         /id="megaplay-player"[^>]*data-id\s*=\s*"(\d+)"/i.exec(pageHtml)?.[1];
       if (!fileId) return null;
 
-      const srcRes = await fetch(`${origin}/stream/getSources?id=${fileId}`, {
-        headers: {
-          "User-Agent": USER_AGENT,
-          Referer: playerUrl,
-          "X-Requested-With": "XMLHttpRequest",
-        },
-        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
-      });
-      if (!srcRes.ok) {
-        if (srcRes.status === 429 || srcRes.status >= 500) this.markHostDown(playerUrl);
-        return null;
+      const srcBody = await this.playerGet(
+        `${origin}/stream/getSources?id=${fileId}`,
+        { "User-Agent": USER_AGENT, Referer: playerUrl, "X-Requested-With": "XMLHttpRequest" },
+        walk,
+      );
+      if (srcBody === null) return null;
+      let data: any;
+      try {
+        data = JSON.parse(srcBody);
+      } catch {
+        return null; // a bad payload is per-episode, not a host failure
       }
-      const data = (await srcRes.json()) as any;
 
-      // Plaintext `sources` (older payloads) is still honoured; otherwise try
-      // to decrypt the `enc` blob locally via AES-256-CBC. When decryption fails we
-      // still extract tracks/intro/outro from the plaintext fields and return
-      // null for m3u8 so the caller can serve the iframe directly.
-      const plain = Array.isArray(data?.sources)
-        ? data.sources
-        : data?.sources?.file
-          ? [{ file: data.sources.file }]
-          : null;
-      const files =
-        plain ?? (typeof data?.enc === "string" ? await this.decryptMegaplayEnc(data.enc) : null);
+      // Plaintext `sources` (older payloads) is still honoured; otherwise the
+      // `enc` blob is decrypted locally. When that fails we still extract
+      // tracks/intro/outro and return m3u8 "" so streams() serves the iframe.
+      const files = await megaplaySourceFiles(data, walk);
 
       const tracks = Array.isArray(data?.tracks) ? data.tracks : [];
       const subtitles = tracks
@@ -934,33 +1056,18 @@ export class Anikoto {
 
       const m3u8File = files?.find((f) => f.file.includes(".m3u8"))?.file;
       if (!m3u8File) {
-        // No decrypted m3u8 available, but preserve metadata for the caller.
-        // Return null so streams() falls back to iframe embedding while still
-        // having access to subtitles/intro/outro via the getSources payload.
+        // No decrypted m3u8 available, but preserve metadata for the caller,
+        // which falls back to iframe embedding.
         if (subtitles.length > 0 || intro || outro) {
-          return {
-            m3u8: "",
-            referer: `${origin}/`,
-            subtitles,
-            intro,
-            outro,
-          };
+          return { m3u8: "", referer: `${origin}/`, subtitles, intro, outro };
         }
         return null;
       }
 
-      return {
-        m3u8: m3u8File,
-        referer: `${origin}/`,
-        subtitles,
-        intro,
-        outro,
-      };
+      return { m3u8: m3u8File, referer: `${origin}/`, subtitles, intro, outro };
     } catch (err) {
-      // A bad payload (SyntaxError) is per-episode; anything else (timeout,
-      // network) means the host itself is struggling.
-      if ((err as any)?.name !== "SyntaxError") this.markHostDown(playerUrl);
-      Logger.error(`Anikoto resolvePlayer error for ${playerUrl}: ${String(err)}`);
+      // Host failures were already counted in playerGet; this is our side.
+      if (!walk?.aborted) Logger.error(`Anikoto resolvePlayer error for ${playerUrl}: ${String(err)}`);
       return null;
     }
   }
@@ -971,6 +1078,7 @@ export class Anikoto {
     episodeId: string,
     subOrDub: "softsub" | "dub" | "hardsub" = "hardsub",
   ): Promise<AnikotoServer[]> {
+    const slots: (AnikotoServer | null)[] = [];
     try {
       let parsed = this.parseEpisodeId(episodeId);
       if (!parsed) return [];
@@ -982,164 +1090,265 @@ export class Anikoto {
         if (!info?.aniId) return [];
         parsed = { ...parsed, aniId: info.aniId };
       }
+      const ep = parsed;
 
-      const referer = `${this.baseUrl}/watch/${parsed.slug}/ep-${parsed.ep}`;
-      const token = await this.getEpisodeServersToken(parsed.slug, parsed.aniId, parsed.ep);
-      if (!token) return [];
-
-      const serverList = this.selectServers(await this.fetchServerList(token, referer), subOrDub);
-
-      const servers = await Promise.all(
-        serverList.map(async (s): Promise<AnikotoServer | null> => {
-          const src = await this.getSource(s.linkId, referer);
-          if (!src) return null;
+      await this.withDeadline(this.WATCH_DEADLINE_MS, async (walk) => {
+        const referer = `${this.baseUrl}/watch/${ep.slug}/ep-${ep.ep}`;
+        const token = await this.getEpisodeServersToken(ep.slug, ep.aniId, ep.ep, walk);
+        if (!token) return;
+        const serverList = this.selectServers(
+          await this.fetchServerList(token, referer, walk),
+          subOrDub,
+        );
+        await this.pool(serverList.length, this.SERVER_CONCURRENCY, walk, async (i) => {
+          const s = serverList[i]!;
+          const src = await this.getSource(s.linkId, referer, walk);
+          if (!src) return;
           const typeAgnostic = this.isTypeAgnosticPlayer(src.url);
-          if (typeAgnostic && s.type === "dub") return null;
-          return {
+          if (typeAgnostic && s.type === "dub") return;
+          const server: AnikotoServer = {
             name: `anikoto ${s.name}${typeAgnostic ? " (SoftSub)" : this.typeSuffix(s.type)}`.toLowerCase(),
-            url: await this.liveEmbedUrl(src.url),
+            url: this.quickEmbedUrl(src.url),
             isDub: s.type === "dub",
             intro: { start: src.intro[0], end: src.intro[1] },
             outro: { start: src.outro[0], end: src.outro[1] },
           };
-        }),
-      );
-
-      return servers.filter((s): s is AnikotoServer => s !== null);
+          slots[i] = server; // usable as-is if the deadline lands mid-check
+          slots[i] = { ...server, url: await this.liveEmbedUrl(src.url, walk) };
+        });
+      });
+      return slots.filter((s): s is AnikotoServer => !!s);
     } catch (err) {
       Logger.error(`Anikoto fetchEpisodeServers error: ${String(err)}`);
-      return [];
+      return slots.filter((s): s is AnikotoServer => !!s);
     }
   }
 
   // ─── Public: Streams ─────────────────────────────────────────────────────────────
 
+  // What selectServers actually branches on: dub, hardsub, everything else
+  // (undefined, "softsub", "sub", "hindi", junk) is softsub. Keying the
+  // single-flight and the cache on this lets equivalent requests share a walk.
+  private static normalizeType(type?: string): "softsub" | "dub" | "hardsub" {
+    return type === "dub" || type === "hardsub" ? type : "softsub";
+  }
+
   static streams(episodeId: string, type?: "softsub" | "dub" | "hardsub"): Promise<any> {
-    const key = `${type ?? ""}|${episodeId}`;
+    const t = this.normalizeType(type);
+    const key = `${t}|${episodeId}`;
+    const hit = this.streamsCache.get(key);
+    if (hit) {
+      if (hit.until > Date.now()) return Promise.resolve(hit.value);
+      this.streamsCache.delete(key);
+    }
     const pending = this.streamsInflight.get(key);
     if (pending) return pending;
-    const run = this.streamsUncached(episodeId, type).finally(() => {
-      this.streamsInflight.delete(key);
-    });
+    const run = this.streamsUncached(episodeId, t)
+      .then(({ value, complete }) => {
+        if (complete && value.results.length > 0) {
+          if (this.streamsCache.size >= this.RESULT_CACHE_MAX) {
+            // Map iterates in insertion order: drop the oldest entry.
+            const oldest = this.streamsCache.keys().next().value;
+            if (oldest !== undefined) this.streamsCache.delete(oldest);
+          }
+          // A result with iframe fallbacks reflects a host that was failing
+          // just now; keep it only briefly (under the breaker cooldown) so a
+          // recovered host is picked up again.
+          const allHls = value.results.every((r: AnikotoStreamSource) =>
+            r.sources.every((src) => src.type === "hls"),
+          );
+          const ttl = allHls ? this.RESULT_TTL_MS : this.DEGRADED_RESULT_TTL_MS;
+          this.streamsCache.set(key, { until: Date.now() + ttl, value });
+        }
+        return value;
+      })
+      .finally(() => {
+        this.streamsInflight.delete(key);
+      });
     this.streamsInflight.set(key, run);
     return run;
   }
 
+  /** One server's sources, written into its slot; a provisional iframe first, the resolved HLS after. */
+  private static async resolveServer(
+    s: { type: string; name: string; linkId: string },
+    referer: string,
+    isDub: boolean,
+    walk: AbortSignal,
+    put: (slot: ServerSlot) => void,
+  ): Promise<void> {
+    const src = await this.getSource(s.linkId, referer, walk);
+    if (!src) return;
+
+    const typeAgnostic = this.isTypeAgnosticPlayer(src.url);
+    if (typeAgnostic && s.type === "dub") return;
+    const name = `Anikoto ${s.name}${typeAgnostic ? " (SoftSub)" : this.typeSuffix(s.type)}`;
+    const isAlreadyHls = /\.m3u8(\?|$)/i.test(src.url);
+    const base = { srcIntro: src.intro, srcOutro: src.outro };
+
+    if (isAlreadyHls || !/(megaplay\.buzz|vidwish\.live|vidtube\.site)/i.test(src.url)) {
+      put({
+        ...base,
+        entry: {
+          name,
+          iframe: src.url,
+          sources: [{ file: src.url, type: isAlreadyHls ? "hls" : "iframe" }],
+          subtitles: [],
+          download: null,
+          ...(isAlreadyHls ? {} : { headers: this.embedHeaders() }),
+        },
+      });
+      return;
+    }
+
+    // Provisional: what this server is worth if the deadline lands before
+    // its player resolves.
+    const quick = this.quickEmbedUrl(src.url);
+    put({
+      ...base,
+      provisional: src.url,
+      entry: {
+        name,
+        iframe: quick,
+        sources: [{ file: quick, type: "iframe" }],
+        subtitles: [],
+        download: null,
+        headers: this.embedHeaders(),
+      },
+    });
+
+    // Clients embed `iframe` directly, so it must point at the player host
+    // that actually answered — not a mirror that's currently down.
+    let playerUrl = src.url;
+    let resolved = await this.resolvePlayer(playerUrl, walk);
+    if (!resolved) {
+      const mirror = this.mirrorPlayerUrl(playerUrl);
+      if (mirror) {
+        resolved = await this.resolvePlayer(mirror, walk);
+        if (resolved) playerUrl = mirror;
+      }
+    }
+    if (resolved && resolved.m3u8) {
+      put({
+        ...base,
+        rIntro: resolved.intro,
+        rOutro: resolved.outro,
+        entry: {
+          name,
+          iframe: playerUrl,
+          sources: [{ file: resolved.m3u8, type: "hls" }],
+          // Subtitle CDN hard-checks Referer; players don't inject it for
+          // sidecar fetches, so serve VTTs through our proxy (which adds
+          // the Referer server-side) instead of the raw 403-gated url.
+          subtitles: resolved.subtitles.map((tr) => ({
+            url: proxifyFetch(tr.url!, { Referer: resolved.referer }),
+            lang: tr.lang,
+            type: isDub ? "none" : "soft",
+          })),
+          download: null,
+          headers: { Referer: resolved.referer },
+        },
+      });
+      return;
+    }
+
+    // Decryption failed or no m3u8 available. Before serving the iframe,
+    // verify the player host is actually up — vidwish.live goes down for
+    // days at a time while megaplay.buzz stays alive.
+    const liveIframe = await this.liveEmbedUrl(playerUrl, walk);
+    put({
+      ...base,
+      rIntro: resolved?.intro,
+      rOutro: resolved?.outro,
+      entry: {
+        name,
+        iframe: liveIframe,
+        sources: [{ file: liveIframe, type: "iframe" }],
+        subtitles: resolved?.subtitles?.length
+          ? resolved.subtitles.map((tr) => ({
+              url: proxifyFetch(tr.url!, { Referer: resolved.referer! }),
+              lang: tr.lang,
+              type: isDub ? "none" : "soft",
+            }))
+          : [],
+        download: null,
+        headers: this.embedHeaders(),
+      },
+    });
+  }
+
   private static async streamsUncached(
     episodeId: string,
-    type?: "softsub" | "dub" | "hardsub",
-  ): Promise<any> {
+    requested: "softsub" | "dub" | "hardsub",
+  ): Promise<{ value: any; complete: boolean }> {
+    const isDub = requested === "dub";
+    const empty = { value: { isDub, results: [] }, complete: false };
     try {
       let parsed = this.parseEpisodeId(episodeId);
-      if (!parsed) return { isDub: false, results: [] };
+      if (!parsed) return empty;
 
       // Bare slug from /recent-episodes has no aniId — resolve it via /info
       // so getEpisodeServersToken can build the correct composite ID.
       if (!parsed.aniId) {
         const info = await this.info(parsed.slug);
-        if (!info?.aniId) return { isDub: false, results: [] };
+        if (!info?.aniId) return empty;
         parsed = { ...parsed, aniId: info.aniId };
       }
+      const ep = parsed;
 
-      const requested = type ?? "softsub";
-      const isDub = requested === "dub";
-      const referer = `${this.baseUrl}/watch/${parsed.slug}/ep-${parsed.ep}`;
+      // Filled in upstream server order, whatever order they resolve in.
+      const slots: (ServerSlot | null)[] = [];
+      const complete = await this.withDeadline(this.WATCH_DEADLINE_MS, async (walk) => {
+        const referer = `${this.baseUrl}/watch/${ep.slug}/ep-${ep.ep}`;
+        const token = await this.getEpisodeServersToken(ep.slug, ep.aniId, ep.ep, walk);
+        if (!token) return;
+        const serverList = this.selectServers(
+          await this.fetchServerList(token, referer, walk),
+          requested,
+        );
+        await this.pool(serverList.length, this.SERVER_CONCURRENCY, walk, (i) =>
+          this.resolveServer(serverList[i]!, referer, isDub, walk, (slot) => {
+            slots[i] = slot;
+          }),
+        );
+      });
 
-      const token = await this.getEpisodeServersToken(parsed.slug, parsed.aniId, parsed.ep);
-      if (!token) return { isDub, results: [] };
-
-      const serverList = this.selectServers(await this.fetchServerList(token, referer), requested);
-
-      let globalIntro: [number, number] | null = null;
-      let globalOutro: [number, number] | null = null;
-      const results: AnikotoStreamSource[] = [];
-
-      for (const s of serverList) {
-        const src = await this.getSource(s.linkId, referer);
-        if (!src) continue;
-
-        const typeAgnostic = this.isTypeAgnosticPlayer(src.url);
-        if (typeAgnostic && s.type === "dub") continue;
-        const name = `Anikoto ${s.name}${typeAgnostic ? " (SoftSub)" : this.typeSuffix(s.type)}`;
-        const isAlreadyHls = /\.m3u8(\?|$)/i.test(src.url);
-        if (!isAlreadyHls && /(megaplay\.buzz|vidwish\.live|vidtube\.site)/i.test(src.url)) {
-          // Clients embed `iframe` directly, so it must point at the player
-          // host that actually answered — not a mirror that's currently down.
-          let playerUrl = src.url;
-          let resolved = await this.resolvePlayer(playerUrl);
-          if (!resolved) {
-            const mirror = this.mirrorPlayerUrl(playerUrl);
-            if (mirror) {
-              resolved = await this.resolvePlayer(mirror);
-              if (resolved) playerUrl = mirror;
-            }
-          }
-          if (resolved && resolved.m3u8) {
-            results.push({
-              name,
-              iframe: playerUrl,
-              sources: [{ file: resolved.m3u8, type: "hls" }],
-              // Subtitle CDN hard-checks Referer; players don't inject it for
-              // sidecar fetches, so serve VTTs through our proxy (which adds
-              // the Referer server-side) instead of the raw 403-gated url.
-              subtitles: resolved.subtitles.map((tr) => ({
-                url: proxifyFetch(tr.url, { Referer: resolved.referer }),
-                lang: tr.lang,
-                type: isDub ? "none" : "soft",
-              })),
-              download: null,
-              headers: { Referer: resolved.referer },
-            });
-            if (!globalIntro && resolved.intro) globalIntro = resolved.intro;
-            if (!globalOutro && resolved.outro) globalOutro = resolved.outro;
-          } else {
-            // Decryption failed or no m3u8 available. Before serving the
-            // iframe, verify the player host is actually up — vidwish.live
-            // goes down for days at a time while megaplay.buzz stays alive.
-            // /servers already does this via liveEmbedUrl(); /watch must too.
-            const liveIframe = await this.liveEmbedUrl(playerUrl);
-            results.push({
-              name,
-              iframe: liveIframe,
-              sources: [{ file: liveIframe, type: "iframe" }],
-              subtitles: resolved?.subtitles?.length
-                ? resolved.subtitles.map((tr) => ({
-                    url: proxifyFetch(tr.url!, { Referer: resolved.referer! }),
-                    lang: tr.lang,
-                    type: isDub ? "none" : "soft",
-                  }))
-                : [],
-              download: null,
-              headers: this.embedHeaders(),
-            });
-            if (!globalIntro && resolved?.intro) globalIntro = resolved.intro;
-            if (!globalOutro && resolved?.outro) globalOutro = resolved.outro;
-          }
-        } else {
-          results.push({
-            name,
-            iframe: src.url,
-            sources: [{ file: src.url, type: isAlreadyHls ? "hls" : "iframe" }],
-            subtitles: [],
-            download: null,
-            ...(isAlreadyHls ? {} : { headers: this.embedHeaders() }),
-          });
-        }
-
-        // skip markers from the server payload as a fallback
-        if (!globalIntro && (src.intro[0] || src.intro[1])) globalIntro = src.intro;
-        if (!globalOutro && (src.outro[0] || src.outro[1])) globalOutro = src.outro;
+      // Snapshot now: work still unwinding after a deadline must not change
+      // what this response says.
+      const filled = slots
+        .filter((s): s is ServerSlot => !!s)
+        .map((s) => {
+          if (!s.provisional) return s;
+          const url = this.quickEmbedUrl(s.provisional);
+          return { ...s, entry: { ...s.entry, iframe: url, sources: [{ file: url, type: "iframe" }] } };
+        });
+      // Skip markers: first server (in upstream order) that has any; the
+      // player's getSources markers win over the ajax payload's.
+      const nonZero = (v: [number, number]) => (v[0] || v[1] ? v : undefined);
+      let intro: [number, number] | undefined;
+      let outro: [number, number] | undefined;
+      for (const s of filled) {
+        intro ??= s.rIntro ?? nonZero(s.srcIntro);
+        outro ??= s.rOutro ?? nonZero(s.srcOutro);
+      }
+      if (!complete) {
+        Logger.warn(
+          `Anikoto watch deadline hit for ${episodeId} (${requested}): returning ${filled.length} server(s)`,
+        );
       }
 
       return {
-        isDub,
-        results,
-        ...(globalIntro ? { intro: globalIntro } : {}),
-        ...(globalOutro ? { outro: globalOutro } : {}),
+        value: {
+          isDub,
+          results: filled.map((s) => s.entry),
+          ...(intro ? { intro } : {}),
+          ...(outro ? { outro } : {}),
+        },
+        complete,
       };
     } catch (err) {
       Logger.error(`Anikoto streams error: ${String(err)}`);
-      return { isDub: false, results: [] };
+      return empty;
     }
   }
 

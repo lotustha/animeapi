@@ -22,12 +22,12 @@ export const anizenRoutes = new Elysia({ prefix: "/anizen" })
   // ─── Spotlight ─────────────────────────────────────────────────────────────
   .get("/spotlight", async () => {
     // Short TTL: spotlight sub/dub counts move daily as new episodes air.
-    const cachedData = await Cache.get("anizen:v4:spotlight");
+    const cachedData = await Cache.get("anizen:v5:spotlight");
     if (cachedData) return { results: JSON.parse(cachedData) };
 
     const results = await Anizen.spotlight();
     if (results && results.length > 0) {
-      Cache.set("anizen:v4:spotlight", JSON.stringify(results), 3600);
+      Cache.set("anizen:v5:spotlight", JSON.stringify(results), 3600);
     }
     return { results };
   })
@@ -218,7 +218,7 @@ export const anizenRoutes = new Elysia({ prefix: "/anizen" })
       return { message: "id is required" };
     }
 
-    const key = `anizen:v4:info:${id}`;
+    const key = `anizen:v5:info:${id}`;
     const cachedData = await Cache.get(key);
     if (cachedData) return JSON.parse(cachedData);
 

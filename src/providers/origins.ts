@@ -9,7 +9,11 @@ export const ANIMEKAI_MIRRORS = [
 export const anigo = "https://anigo.to";
 export const hianime = "https://hianime.at";
 export const anizen = "https://anizen.tr";
-export const anizen_api = "https://cdn.anizen.tr";
+// The JSON API moved back from cdn.anizen.tr to api.anizen.tr (the host the
+// anizen.tr frontend itself now calls). cdn.anizen.tr answers Cloudflare 521
+// (origin down) to every request, from the VPS and from residential IPs alike
+// -- which is why every anizen endpoint returned empty results (2026-12-14).
+export const anizen_api = "https://api.anizen.tr";
 // Primary + mirrors for anikoto. The VPS IP gets blocked intermittently on
 // individual domains; rotating across all five keeps streams alive. Order:
 // primary TV domain first, then regional/short/network mirrors.

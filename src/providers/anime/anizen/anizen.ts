@@ -7,6 +7,7 @@ import { anizen as anizenOrigin, anizen_api as anizenApi } from "../../origins.j
 import { USER_AGENT } from "../animepahe/scraper/index.js";
 import { fetchVariants } from "./scraper/hls.js";
 import { getVidmolySource, isVidmolyUrl } from "./scraper/vidmoly.js";
+import { megaplaySourceFiles } from "../megaplay.js";
 import type {
   AnizenAudioType,
   AnizenEpisode,
@@ -24,7 +25,7 @@ import type {
   AnizenTypeParam,
 } from "./types.js";
 
-// Wraps the upstream JSON API at aniapi.anizen.tr. Endpoint set + response
+// Wraps the upstream JSON API at api.anizen.tr. Endpoint set + response
 // shapes intentionally mirror src/providers/anime/animekai so /anime/anizen/*
 // is drop-in compatible with /anime/animekai/*.
 export class Anizen {
@@ -48,17 +49,20 @@ export class Anizen {
   }
 
   // Upstream is mid-migration and leaks several unreachable hosts in its JSON.
-  // Rewrite them all to cdn.anizen.tr (verified reachable, path-compatible)
+  // Rewrite them all to the live API host (api.anizen.tr, path-compatible)
   // before parsing so every surfaced poster/player/embed URL works:
-  //   - aniapi.anizen.tr   → old NXDOMAIN host still hardcoded in some URLs
+  //   - aniapi.anizen.tr   → old NXDOMAIN host still hardcoded in poster URLs
+  //   - cdn.anizen.tr      → the previous API host, now a Cloudflare 521
   //   - cdn.slay-knight.xyz → dead poster CDN used by /api/home + /api/info
   //   - http://127.0.0.1:<port> / localhost → internal player host leaked in
   //     /api/stream link.file + server embeds (the iframe-not-loading bug)
   private static rewriteHosts(text: string): string {
+    const live = new URL(this.api).host;
     return text
-      .replaceAll("aniapi.anizen.tr", "cdn.anizen.tr")
-      .replaceAll("cdn.slay-knight.xyz", "cdn.anizen.tr")
-      .replace(/https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/gi, "https://cdn.anizen.tr");
+      .replaceAll("aniapi.anizen.tr", live)
+      .replaceAll("cdn.anizen.tr", live)
+      .replaceAll("cdn.slay-knight.xyz", live)
+      .replace(/https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?/gi, `https://${live}`);
   }
 
   private static async getJson<T = any>(path: string): Promise<T | null> {
@@ -77,7 +81,7 @@ export class Anizen {
   }
 
   // Fetches an SSR HTML page off the public frontend (anizen.tr). Used for
-  // search, whose JSON API (cdn.anizen.tr/api/search) is broken upstream and
+  // search, whose JSON API (/api/search) is broken upstream and
   // returns empty `data` for every keyword — the only working surface is the
   // server-rendered /search page.
   private static async getHtml(path: string): Promise<string | null> {
@@ -721,6 +725,30 @@ export class Anizen {
     }
   }
 
+  /**
+   * GET a player-host URL and read its body. The only place the player-host
+   * breaker trips: a network error or timeout, 429 or 5xx -- what the host
+   * did, never a parse error or a bug in our own code. Null on any failure.
+   */
+  private static async playerGet(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<string | null> {
+    if (this.hostDown(url)) return null;
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS) });
+      if (!res.ok) {
+        if (res.status === 429 || res.status >= 500) this.markHostDown(url);
+        res.body?.cancel().catch(() => {});
+        return null;
+      }
+      return await res.text();
+    } catch {
+      this.markHostDown(url);
+      return null;
+    }
+  }
+
   // Steps 2+3 of the chain against one mirror: scrape data-id off the inner
   // player page, then call that same host's getSources.
   private static async resolveInnerPlayer(innerUrl: string): Promise<{
@@ -730,17 +758,12 @@ export class Anizen {
     intro?: { start: number; end: number };
     outro?: { start: number; end: number };
   } | null> {
-    if (this.hostDown(innerUrl)) return null;
     try {
-      const pageRes = await fetch(innerUrl, {
-        headers: { "User-Agent": USER_AGENT, Referer: `${this.site}/` },
-        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
+      const pageHtml = await this.playerGet(innerUrl, {
+        "User-Agent": USER_AGENT,
+        Referer: `${this.site}/`,
       });
-      if (!pageRes.ok) {
-        if (pageRes.status === 429 || pageRes.status >= 500) this.markHostDown(innerUrl);
-        return null;
-      }
-      const pageHtml = await pageRes.text();
+      if (pageHtml === null) return null;
       const idMatch =
         /data-id\s*=\s*"(\d+)"/i.exec(pageHtml) ||
         /id="megaplay-player"[^>]*data-id\s*=\s*"(\d+)"/i.exec(pageHtml);
@@ -748,20 +771,22 @@ export class Anizen {
       if (!fileId) return null;
 
       const origin = new URL(innerUrl).origin;
-      const srcRes = await fetch(`${origin}/stream/getSources?id=${fileId}`, {
-        headers: {
-          "User-Agent": USER_AGENT,
-          Referer: innerUrl,
-          "X-Requested-With": "XMLHttpRequest",
-        },
-        signal: AbortSignal.timeout(this.PLAYER_TIMEOUT_MS),
+      const srcBody = await this.playerGet(`${origin}/stream/getSources?id=${fileId}`, {
+        "User-Agent": USER_AGENT,
+        Referer: innerUrl,
+        "X-Requested-With": "XMLHttpRequest",
       });
-      if (!srcRes.ok) {
-        if (srcRes.status === 429 || srcRes.status >= 500) this.markHostDown(innerUrl);
-        return null;
+      if (srcBody === null) return null;
+      let data: any;
+      try {
+        data = JSON.parse(srcBody);
+      } catch {
+        return null; // a bad payload is per-episode, not a host failure
       }
-      const data = (await srcRes.json()) as any;
-      const file: string | undefined = data?.sources?.file;
+      // The players now ship the source list AES-encrypted in `enc` (no
+      // plaintext `sources`), which left every anizen stream iframe-only.
+      const files = await megaplaySourceFiles(data);
+      const file = files?.find((f) => f.file.includes(".m3u8"))?.file ?? files?.[0]?.file;
       if (!file) return null;
 
       const tracks = Array.isArray(data.tracks) ? data.tracks : [];
@@ -785,9 +810,8 @@ export class Anizen {
 
       return { m3u8: file, referer: `${origin}/`, subtitles, intro, outro };
     } catch (err) {
-      // A bad payload (SyntaxError) is per-episode; anything else (timeout,
-      // network) means the host itself is struggling.
-      if ((err as any)?.name !== "SyntaxError") this.markHostDown(innerUrl);
+      // Host failures were already counted in playerGet; this is our side.
+      Logger.error(`Anizen resolveInnerPlayer error for ${innerUrl}: ${String(err)}`);
       return null;
     }
   }

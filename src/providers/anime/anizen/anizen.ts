@@ -326,6 +326,10 @@ export class Anizen {
     for (const items of lists) {
       for (const it of items) {
         if (!it?.id || seen.has(it.id)) continue;
+        // Upstream /api/schedule now ids its items "ep-<n>" (the episode
+        // number, data_id null) instead of the anime slug. Those ids resolve
+        // to nothing, so a card built from one is a dead link -- drop it.
+        if (/^ep-\d+$/i.test(String(it.id))) continue;
         seen.add(it.id);
         const ep = this.toInt(it.episode_no);
         results.push({

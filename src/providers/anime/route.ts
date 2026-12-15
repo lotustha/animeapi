@@ -260,6 +260,9 @@ export const animeRoutes = new Elysia({ prefix: "/anime" })
           "GET /anime/anikoto/info/:id               → Full title details + episodes",
           "GET /anime/anikoto/watch/:episodeId       → Decrypted m3u8 sources + Referer header (query: type=softsub|hardsub|dub)",
           "GET /anime/anikoto/servers/:episodeId     → Episode servers (query: type=softsub|hardsub|dub)",
+          "    ↳ 18+ filter: every listing (and /info recommendations) drops Hentai/Ecchi titles",
+          "      unless ?adult=1; /genre/hentai|ecchi are empty without it. /info always carries",
+          "      isAdult and is never refused.",
         ],
 
         animelok: [

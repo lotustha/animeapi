@@ -1,6 +1,12 @@
 import { Elysia } from "elysia";
 import { Cache } from "../../../core/cache.js";
 import { Anikoto } from "./anikoto.js";
+import { AnikotoAdult } from "./adult.js";
+
+// 18+ filter (see ./adult.ts): `?adult=1` = unfiltered, anything else = adult
+// titles dropped. Applied at response time to fresh and cached bodies alike, so
+// cache keys are unchanged. /info is never refused; it gains `isAdult`.
+AnikotoAdult.start();
 
 export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
 
@@ -9,51 +15,51 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:search:${query}:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.search(query, page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 43200); // 12 hours
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Spotlight ─────────────────────────────────────────────────────────────
-  .get("/spotlight", async () => {
+  .get("/spotlight", async ({ query: qs }) => {
     const cachedData = await Cache.get("anikoto:spotlight");
-    if (cachedData) return { results: JSON.parse(cachedData) };
+    if (cachedData) return { results: AnikotoAdult.list(JSON.parse(cachedData), qs) };
 
     const results = await Anikoto.spotlight();
     if (results && results.length > 0) {
       Cache.set("anikoto:spotlight", JSON.stringify(results), 43200);
     }
-    return { results };
+    return { results: AnikotoAdult.list(results, qs) };
   })
 
   // ─── Schedule ──────────────────────────────────────────────────────────────
-  .get("/schedule/:date", async ({ params: { date } }) => {
+  .get("/schedule/:date", async ({ params: { date }, query: qs }) => {
     const key = `anikoto:schedule:${date}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return { results: JSON.parse(cachedData) };
+    if (cachedData) return { results: AnikotoAdult.list(JSON.parse(cachedData), qs) };
 
     const results = await Anikoto.schedule(date);
     if (results && results.length > 0) {
       Cache.set(key, JSON.stringify(results), 3600); // 1 hour
     }
-    return { results };
+    return { results: AnikotoAdult.list(results, qs) };
   })
 
   // ─── Search Suggestions ────────────────────────────────────────────────────
-  .get("/suggestions/:query", async ({ params: { query } }) => {
+  .get("/suggestions/:query", async ({ params: { query }, query: qs }) => {
     const key = `anikoto:suggestions:${query}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return { results: JSON.parse(cachedData) };
+    if (cachedData) return { results: AnikotoAdult.list(JSON.parse(cachedData), qs) };
 
     const results = await Anikoto.suggestions(query);
     if (results && results.length > 0) {
       Cache.set(key, JSON.stringify(results), 43200);
     }
-    return { results };
+    return { results: AnikotoAdult.list(results, qs) };
   })
 
   // ─── Recent Episodes (latest updated) ──────────────────────────────────────
@@ -61,13 +67,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:recent-episodes:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.recentlyUpdated(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 300); // 5 minutes — balances freshness vs upstream latency
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Recently Added (new release) ───────────────────────────────────────────
@@ -75,13 +81,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:recent-added:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.recentlyAdded(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 300); // 5 minutes
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Latest Completed (finished airing) ─────────────────────────────────────
@@ -89,13 +95,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:completed:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.latestCompleted(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 43200);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── New Releases ──────────────────────────────────────────────────────────
@@ -103,13 +109,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:new-releases:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.newReleases(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 43200);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Most Viewed ───────────────────────────────────────────────────────────
@@ -117,13 +123,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:most-viewed:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.mostViewed(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Movies ────────────────────────────────────────────────────────────────
@@ -131,13 +137,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:movies:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.movies(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 7);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── TV ────────────────────────────────────────────────────────────────────
@@ -145,13 +151,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:tv:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.tv(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 7);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── OVA ───────────────────────────────────────────────────────────────────
@@ -159,13 +165,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:ova:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.ova(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 7);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── ONA ───────────────────────────────────────────────────────────────────
@@ -173,13 +179,13 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:ona:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.ona(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 7);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Specials ──────────────────────────────────────────────────────────────
@@ -187,44 +193,52 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:specials:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.specials(page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 7);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Genre List ────────────────────────────────────────────────────────────
-  .get("/genres", async () => {
+  .get("/genres", async ({ query: qs }) => {
     const key = `anikoto:genres`;
+    const hide = (list: string[]) =>
+      AnikotoAdult.unfiltered(qs) || !Array.isArray(list)
+        ? list
+        : list.filter((g) => !AnikotoAdult.isAdultGenreSlug(g));
     const cachedData = await Cache.get(key);
-    if (cachedData) return { results: JSON.parse(cachedData) };
+    if (cachedData) return { results: hide(JSON.parse(cachedData)) };
 
     const results = await Anikoto.genres();
     if (results && results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 30);
     }
-    return { results };
+    return { results: hide(results) };
   })
 
   // ─── By Genre ──────────────────────────────────────────────────────────────
   .get("/genre/:genre", async ({ params: { genre }, query: qs }) => {
+    if (AnikotoAdult.isAdultGenreSlug(genre) && !AnikotoAdult.unfiltered(qs)) {
+      return AnikotoAdult.emptyPage();
+    }
     const page = parseInt(qs?.page as string) || 1;
     const key = `anikoto:genre:${genre}:${page}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.paged(JSON.parse(cachedData), qs);
 
     const results = await Anikoto.genreSearch(genre, page);
     if (results && results.results && results.results.length > 0) {
       Cache.set(key, JSON.stringify(results), 86400 * 3);
+      if (AnikotoAdult.isAdultGenreSlug(genre)) AnikotoAdult.absorbAdultPage(results);
     }
-    return results;
+    return AnikotoAdult.paged(results, qs);
   })
 
   // ─── Anime Info ────────────────────────────────────────────────────────────
-  .get("/info/:id?", async ({ params: { id }, set }) => {
+  .get("/info/:id?", async ({ params: { id }, query: qs, set }) => {
     if (!id) {
       set.status = 400;
       return { message: "id is required" };
@@ -232,7 +246,7 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
 
     const key = `anikoto:info:${id}`;
     const cachedData = await Cache.get(key);
-    if (cachedData) return JSON.parse(cachedData);
+    if (cachedData) return AnikotoAdult.info(JSON.parse(cachedData), qs);
 
     const res = await Anikoto.info(id);
     if (!res) {
@@ -246,7 +260,7 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     // Finished shows never change, so keep the long 3-day TTL.
     const ttl = res.status === "Currently Airing" ? 1800 : 86400 * 3;
     Cache.set(key, JSON.stringify(res), ttl);
-    return res;
+    return AnikotoAdult.info(res, qs);
   })
 
   // ─── Watch / Stream Sources ────────────────────────────────────────────────

@@ -61,6 +61,8 @@ export const anikotoInfoSchema = z.object({
   hasDub: z.boolean().optional(),
   subOrDub: z.enum(["sub", "dub", "both"]).optional(),
   genres: z.array(z.string()).optional(),
+  // Added at response time by ./adult.ts (genres include Hentai/Ecchi, or the id is in the adult set).
+  isAdult: z.boolean().optional(),
   recommendations: z.array(anikotoRelatedItemSchema).optional(),
   episodes: z.array(
     z.object({

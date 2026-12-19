@@ -122,5 +122,21 @@ export function deepFilterBlocked<T>(value: T): T {
     }
     return out as T;
   }
+  if (typeof value === "string") return wellFormed(value) as T;
   return value;
+}
+
+/**
+ * `text` with every unpaired UTF-16 surrogate replaced by U+FFFD.
+ *
+ * A string cut in the middle of an emoji keeps half of the surrogate pair, and
+ * JSON.stringify writes that half as an escape like "\ud83d": valid JSON, but
+ * text Flutter refuses to lay out ("string is not well-formed UTF-16"). That was
+ * the top crash of the NooN / Kiro / Mugen Pro apps in December 2026
+ * (Crashlytics 39027fba, 908 NooN users in a week). Riding on deepFilterBlocked
+ * means every /anime JSON response, cached ones included, leaves here repaired.
+ * The PHP backend has the same guard (utf16_guard.php).
+ */
+export function wellFormed(text: string): string {
+  return text.isWellFormed() ? text : text.toWellFormed();
 }

@@ -248,7 +248,19 @@ export const anikotoRoutes = new Elysia({ prefix: "/anikoto" })
     const cachedData = await Cache.get(key);
     if (cachedData) return AnikotoAdult.info(JSON.parse(cachedData), qs);
 
-    const res = await Anikoto.info(id);
+    // One retry on an upstream failure; if it fails again the answer is 503
+    // (retryable, never cached), not 404 -- a token-service hang used to reach
+    // the apps as "Anime not found" for titles that exist.
+    let res: Awaited<ReturnType<typeof Anikoto.info>>;
+    try {
+      res = await Anikoto.info(id, { throwOnError: true }).catch(() =>
+        Anikoto.info(id, { throwOnError: true }),
+      );
+    } catch {
+      set.status = 503;
+      set.headers["Retry-After"] = "5";
+      return { message: "Source is busy, try again" };
+    }
     if (!res) {
       set.status = 404;
       return { message: "Anime not found" };

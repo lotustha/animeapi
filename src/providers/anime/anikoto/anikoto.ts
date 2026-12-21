@@ -260,15 +260,32 @@ export class Anikoto {
     throw lastErr ?? new Error(`Anikoto: every mirror failed for ${path}`);
   }
 
-  /** enc-kai vrf for an aniId. Deterministic (same input → same token), so memoized. */
+  /**
+   * enc-kai vrf for an aniId. Deterministic (same input → same token), so memoized.
+   *
+   * enc-dec.app hangs at random (2026-12-21: 2 of 5 calls from the VPS sat 20s,
+   * the next answered in 0.09s). One 10s attempt failed the whole /info, which
+   * went out as 404 "Anime not found" -- new titles worst, their token not yet
+   * memoized. A hang rarely repeats, so short attempts with retries get through.
+   */
+  private static readonly TOKEN_ATTEMPT_MS = 3_500;
+  private static readonly TOKEN_ATTEMPTS = 3;
   private static async vrfFor(aniId: string, walk?: AbortSignal): Promise<string> {
     const hit = this.tokenCache.get(aniId);
     if (hit) return hit;
-    const vrf = await MegaUp.generateToken(aniId, walk);
-    if (typeof vrf !== "string" || !vrf) throw new Error(`Anikoto: no vrf token for ${aniId}`);
-    if (this.tokenCache.size >= this.TOKEN_CACHE_MAX) this.tokenCache.clear();
-    this.tokenCache.set(aniId, vrf);
-    return vrf;
+    let lastErr: unknown = null;
+    for (let i = 0; i < this.TOKEN_ATTEMPTS && !walk?.aborted; i++) {
+      try {
+        const vrf = await MegaUp.generateToken(aniId, this.sig(walk, this.TOKEN_ATTEMPT_MS));
+        if (typeof vrf !== "string" || !vrf) throw new Error(`Anikoto: no vrf token for ${aniId}`);
+        if (this.tokenCache.size >= this.TOKEN_CACHE_MAX) this.tokenCache.clear();
+        this.tokenCache.set(aniId, vrf);
+        return vrf;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr ?? new Error(`Anikoto: no vrf token for ${aniId}`);
   }
 
   private static headers(): Record<string, string> {
@@ -644,7 +661,16 @@ export class Anikoto {
 
   // ─── Anime Info + Episodes ─────────────────────────────────────────────────────
 
-  static async info(id: string): Promise<AnikotoInfo | null> {
+  /**
+   * `null` means the title does not exist (soft-404 page) or is blocked. With
+   * `throwOnError`, an upstream failure (token service hang, every mirror down)
+   * throws instead of also coming back as `null`, so /info can tell "not found"
+   * from "try again" and never reports a busy upstream as a missing title.
+   */
+  static async info(
+    id: string,
+    opts?: { throwOnError?: boolean },
+  ): Promise<AnikotoInfo | null> {
     try {
       const slug = id.split("$")[0]!;
       if (isBlockedSlug(slug)) return null;
@@ -759,6 +785,10 @@ export class Anikoto {
       return info;
     } catch (err) {
       Logger.error(`Anikoto info error: ${String(err)}`);
+      // The mirrors answering 404 for the watch page is the site saying the
+      // slug does not exist: that stays "not found", not "try again".
+      const notFound = /^HTTP 404 from /.test(err instanceof Error ? err.message : "");
+      if (opts?.throwOnError && !notFound) throw err;
       return null;
     }
   }
@@ -767,14 +797,7 @@ export class Anikoto {
     aniId: string,
     slug: string,
   ): Promise<{ episodes: AnikotoEpisode[]; malId?: string }> {
-    const vrf = await this.vrfFor(aniId);
-    const path = `/ajax/episode/list/${aniId}?vrf=${encodeURIComponent(vrf)}`;
-    const res = await this.fetchWithMirrorFailover(path, {
-      headers: this.ajaxHeaders(`${this.baseUrl}/watch/${slug}`),
-    });
-    const data = await res.json();
-    const html = typeof data?.result === "string" ? data.result : "";
-    const $ = cheerio.load(html);
+    const $ = cheerio.load(await this.episodeListHtml(aniId, slug));
 
     const episodes: AnikotoEpisode[] = [];
     let malId: string | undefined;
@@ -822,6 +845,30 @@ export class Anikoto {
     return { slug, ep: 1, aniId: "" };
   }
 
+  /**
+   * The episode list's html. anikoto does not check the `vrf` on this call
+   * (2026-12-21: no vrf, an empty one and "x" all return the full list, and
+   * the counts match the vrf answer), so it is asked without one and the
+   * enc-dec.app token -- which hangs at random -- is not waited on. A token
+   * already memoized is still sent. Only if the answer has no episodes is the
+   * token fetched and the call repeated, in case anikoto starts checking it.
+   */
+  private static async episodeListHtml(
+    aniId: string,
+    slug: string,
+    walk?: AbortSignal,
+  ): Promise<string> {
+    const headers = this.ajaxHeaders(`${this.baseUrl}/watch/${slug}`);
+    const listPath = (vrf: string) =>
+      `/ajax/episode/list/${aniId}${vrf ? `?vrf=${encodeURIComponent(vrf)}` : ""}`;
+    const html = (data: any) => (typeof data?.result === "string" ? data.result : "");
+
+    const first = html(await this.ajaxJson(listPath(this.tokenCache.get(aniId) ?? ""), headers, walk));
+    if (/data-num=/.test(first) || this.tokenCache.has(aniId)) return first;
+    const vrf = await this.vrfFor(aniId, walk);
+    return html(await this.ajaxJson(listPath(vrf), headers, walk));
+  }
+
   /** Re-fetch the episode list and return the episode's data-ids token. */
   private static async getEpisodeServersToken(
     slug: string,
@@ -830,14 +877,7 @@ export class Anikoto {
     walk?: AbortSignal,
   ): Promise<string | null> {
     try {
-      const vrf = await this.vrfFor(aniId, walk);
-      const path = `/ajax/episode/list/${aniId}?vrf=${encodeURIComponent(vrf)}`;
-      const data = await this.ajaxJson(
-        path,
-        this.ajaxHeaders(`${this.baseUrl}/watch/${slug}`),
-        walk,
-      );
-      const $ = cheerio.load(typeof data?.result === "string" ? data.result : "");
+      const $ = cheerio.load(await this.episodeListHtml(aniId, slug, walk));
       const a = $(`a[data-num="${ep}"]`).first();
       return a.attr("data-ids") || null;
     } catch (err) {

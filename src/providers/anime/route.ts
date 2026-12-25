@@ -18,6 +18,7 @@ import { anividRoutes } from "./anivid/route.js";
 import { anikotoRoutes } from "./anikoto/route.js";
 import { animelokRoutes } from "./animelok/route.js";
 import { aniwavesRoutes } from "./aniwaves/route.js";
+import { aniworldRoutes } from "./aniworld/route.js";
 
 const BLOCKABLE_PARAM_RE = /^(id|slug|anime.?id|episode.?id)$/i;
 
@@ -55,6 +56,7 @@ export const animeRoutes = new Elysia({ prefix: "/anime" })
   .use(anikotoRoutes)
   .use(animelokRoutes)
   .use(aniwavesRoutes)
+  .use(aniworldRoutes)
 
   // ─── Overview Endpoint ────────────────────────────────────────────────────────
   .get(
@@ -74,6 +76,7 @@ export const animeRoutes = new Elysia({ prefix: "/anime" })
         "anikoto",
         "animelok",
         "aniwaves",
+        "aniworld",
       ],
       endpoints: {
         animepahe: [
@@ -310,6 +313,23 @@ export const animeRoutes = new Elysia({ prefix: "/anime" })
           "GET /anime/aniwaves/info/:id               → Full title details + episodes (id = slug-id)",
           "GET /anime/aniwaves/watch/:episodeId       → Framable embed iframe + intro/outro (query: type=sub|softsub|dub)",
           "GET /anime/aniwaves/servers/:episodeId     → Episode servers (query: type)",
+        ],
+
+        aniworld: [
+          "GET /anime/aniworld/search/:query?page=    → Search (AniWorld autocomplete)",
+          "GET /anime/aniworld/suggestions/:query     → Search suggestions",
+          "GET /anime/aniworld/popular?page=          → Popular anime (beliebte-animes)",
+          "GET /anime/aniworld/recent-episodes        → Recently updated episodes",
+          "GET /anime/aniworld/genre/:genre?page=     → Browse by genre",
+          "GET /anime/aniworld/info/:id               → Full details + all seasons & episodes (id = slug)",
+          "GET /anime/aniworld/servers/:episodeId     → Episode servers (query: type=sub|dub|gersub)",
+          "GET /anime/aniworld/watch/:episodeId       → Stream sources (query: type=sub|dub|gersub)",
+          "    ↳ German site. type=sub → Englisch Untertitel (lang-id 2, default),",
+          "      type=dub → Deutsch Synchron (lang-id 1), type=gersub → Deutsch Untertitel (lang-id 3).",
+          "    ↳ ids are <slug>$ep=<season>x<episode>; staffel-0 (season 0) is films/specials.",
+          "    ↳ VOE and Vidmoly resolve to proxied HLS `sources` (+ VOE mp4 `download`);",
+          "      Doodstream and Filemoon stay iframe-only (`iframe`). Every source carries its",
+          "      hoster Referer in `headers`.",
         ],
       },
     }),

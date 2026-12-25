@@ -16,8 +16,13 @@ export const MEDIA_PROXY = "https://cdn.dramadizilerim.xyz";
 export type Playable =
   /** A link the player can open itself. */
   | { how: "direct"; url: string; isM3U8: boolean }
-  /** A link that only answers dramatip's origin: it goes through our proxy. */
-  | { how: "origin-proxy"; url: string; isM3U8: true };
+  /**
+   * A stream from one of dramatip's gateway-fronted apps (ShortTV,
+   * MyDramaWave). `url` is the stream through dramatip's media gateway, which
+   * wants dramatip's Origin; `raw` is the app's own host, tried first at watch
+   * time because the gateway is not always up (see dramatip.ts / preferRaw).
+   */
+  | { how: "origin-proxy"; url: string; raw: string; isM3U8: true };
 
 export type Verdict = Playable | { how: "unsupported"; why: string };
 
@@ -34,8 +39,10 @@ export function viaMediaProxy(url: string): string {
  *   goodshort  the same, under its own name, from an extensionless path
  *   mp4        a file - unless its name says `.encrypt.`: DramaBox's signed
  *              MP4s are AES-CBC inside and only the browser player opens them
- *   dramawave  ShortTV / MyDramaWave: the CDN refuses every direct request,
- *              and answers through the media proxy when Origin is dramatip's
+ *   dramawave  ShortTV / MyDramaWave: fronted by dramatip's media gateway.
+ *              Some apps' own hosts answer a direct request and some do not,
+ *              so both the gateway url and the raw url are carried and the
+ *              caller picks at watch time (dramatip.ts / preferRaw).
  */
 export function verdictFor(type: string | undefined, url: string): Verdict {
   if (!/^https?:\/\//i.test(url)) return { how: "unsupported", why: "not a url" };
@@ -47,7 +54,7 @@ export function verdictFor(type: string | undefined, url: string): Verdict {
       if (/\.encrypt\./i.test(url)) return { how: "unsupported", why: "encrypted mp4" };
       return { how: "direct", url, isM3U8: /\.m3u8(\?|$)/i.test(url) };
     case "dramawave":
-      return { how: "origin-proxy", url: viaMediaProxy(url), isM3U8: true };
+      return { how: "origin-proxy", url: viaMediaProxy(url), raw: url, isM3U8: true };
     default:
       return { how: "unsupported", why: `type ${type ?? "none"}` };
   }

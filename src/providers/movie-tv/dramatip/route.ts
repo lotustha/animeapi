@@ -169,7 +169,8 @@ export const dramatipRoutes = new Elysia({ prefix: "/dramatip" })
       return answering(set, async () => {
         const number = Math.max(1, parseInt(episode, 10));
         const lang = readLang(query);
-        const key = `dramatip:v2:watch:${lang}:${slug}:${number}`;
+        // v3: v2 cached gateway links that now 429 (Cloudflare 1027) for hours.
+        const key = `dramatip:v3:watch:${lang}:${slug}:${number}`;
 
         // `?fresh=1` is the player saying the last link did not play.
         const cached = query?.fresh === "1" ? null : await Cache.get(key);

@@ -93,9 +93,7 @@ describe("parseInfo", () => {
 
   it("reads every episode from the flight payload, in order", () => {
     expect(info.episodes).toHaveLength(35);
-    expect(info.episodes.map((e) => e.number)).toEqual(
-      Array.from({ length: 35 }, (_, i) => i + 1),
-    );
+    expect(info.episodes.map((e) => e.number)).toEqual(Array.from({ length: 35 }, (_, i) => i + 1));
     expect(info.episodes[0].thumbnail).toMatch(/^https:\/\//);
     expect(info.episodes.every((e) => e.isPlayable)).toBe(true);
   });
@@ -170,7 +168,11 @@ describe("choosing a source", () => {
       { type: "storyreel", enc: "b" },
       { type: "hls", enc: "c" },
     ];
-    const urls: Record<string, string> = { a: "https://pl.example/1.mp4", b: "https://x/2", c: "https://h/3.m3u8" };
+    const urls: Record<string, string> = {
+      a: "https://pl.example/1.mp4",
+      b: "https://x/2",
+      c: "https://h/3.m3u8",
+    };
     const { picks, why } = chooseAll(chain as never, (e) => urls[e]);
     expect(picks.map((p) => p.entry.type)).toEqual(["mp4", "hls"]);
     expect(why).toEqual(["type storyreel"]);
@@ -184,11 +186,13 @@ describe("choosing a source", () => {
     expect(picked.play.url).not.toMatch(/encrypt/);
   });
 
-  it("ShortTV: only through the media proxy, which wants the origin", () => {
+  it("ShortTV: the gateway url, plus the app's own host as the raw url", () => {
     const picked = choose(descriptor("api-shorttv.json").chain, open);
     if (picked.ok === false) throw new Error("expected a source");
-    expect(picked.play.how).toBe("origin-proxy");
+    if (picked.play.how !== "origin-proxy") throw new Error("expected origin-proxy");
     expect(picked.play.url).toMatch(/^https:\/\/cdn\.dramadizilerim\.xyz\/https\/.+\.m3u8/);
+    // The raw url is the app's own host, which watch() tries before the gateway.
+    expect(picked.play.raw).toMatch(/^https:\/\/(?!cdn\.dramadizilerim\.xyz).+\.m3u8/);
   });
 
   it("a type nobody has looked at fails closed", () => {
@@ -202,7 +206,8 @@ describe("choosing a source", () => {
     const wrong = Buffer.alloc(32, 7).toString("base64");
     const picked = choose(descriptor("api-toonshort.json").chain, (e) => decrypt(e, wrong));
     expect(picked.ok).toBe(false);
-    if (picked.ok === false) expect(picked.why.every((w) => w.includes("undecryptable"))).toBe(true);
+    if (picked.ok === false)
+      expect(picked.why.every((w) => w.includes("undecryptable"))).toBe(true);
   });
 
   it("addresses a CDN url the way the media proxy expects", () => {
@@ -216,7 +221,8 @@ describe("choosing a source", () => {
 
 import { checkDelivery, routeFor } from "./delivers.js";
 
-const answering = (statusFor: (headers: Record<string, string>) => number) =>
+const answering =
+  (statusFor: (headers: Record<string, string>) => number) =>
   async (_url: string, init: RequestInit) =>
     new Response(null, { status: statusFor((init.headers ?? {}) as Record<string, string>) });
 
@@ -224,9 +230,27 @@ describe("dramatip delivery check", () => {
   const origin = { Origin: "https://dramatip.net", Referer: "https://dramatip.net/" };
 
   test("a 2xx is a stream, a 4xx is a refusal, the rest is no verdict", async () => {
-    expect(await checkDelivery("https://h/v.mp4", {}, answering(() => 206))).toBe("yes");
-    expect(await checkDelivery("https://h/v.mp4", {}, answering(() => 437))).toBe("no");
-    expect(await checkDelivery("https://h/v.mp4", {}, answering(() => 503))).toBe("unknown");
+    expect(
+      await checkDelivery(
+        "https://h/v.mp4",
+        {},
+        answering(() => 206),
+      ),
+    ).toBe("yes");
+    expect(
+      await checkDelivery(
+        "https://h/v.mp4",
+        {},
+        answering(() => 437),
+      ),
+    ).toBe("no");
+    expect(
+      await checkDelivery(
+        "https://h/v.mp4",
+        {},
+        answering(() => 503),
+      ),
+    ).toBe("unknown");
     expect(
       await checkDelivery("https://h/v.mp4", {}, async () => {
         throw new Error("timeout");
@@ -235,20 +259,111 @@ describe("dramatip delivery check", () => {
   });
 
   test("a host that wants dramatip's Referer goes through the proxy", async () => {
-    const route = await routeFor("https://h/v.mp4", origin, answering((h) => (h.Referer ? 206 : 437)));
+    const route = await routeFor(
+      "https://h/v.mp4",
+      origin,
+      answering((h) => (h.Referer ? 206 : 437)),
+    );
     expect(route).toEqual({ via: "proxy", headers: origin });
   });
 
   test("a host that answers anyone is linked directly", async () => {
-    expect(await routeFor("https://h/v.mp4", origin, answering(() => 200))).toEqual({ via: "direct" });
+    expect(
+      await routeFor(
+        "https://h/v.mp4",
+        origin,
+        answering(() => 200),
+      ),
+    ).toEqual({ via: "direct" });
   });
 
   test("a host that refuses either way is no source", async () => {
-    expect(await routeFor("https://h/v.mp4", origin, answering(() => 403))).toEqual({ via: "none" });
+    expect(
+      await routeFor(
+        "https://h/v.mp4",
+        origin,
+        answering(() => 403),
+      ),
+    ).toEqual({ via: "none" });
   });
 
   test("a slow host is given the benefit of the doubt", async () => {
-    expect(await routeFor("https://h/v.mp4", origin, answering(() => 504))).toEqual({ via: "direct" });
+    expect(
+      await routeFor(
+        "https://h/v.mp4",
+        origin,
+        answering(() => 504),
+      ),
+    ).toEqual({ via: "direct" });
+  });
+});
+
+// ── dramawave host preference (preferRaw) ─────────────────────────────────────
+
+import { preferRaw } from "./delivers.js";
+
+describe("dramatip dramawave host preference", () => {
+  const origin = { Origin: "https://dramatip.net", Referer: "https://dramatip.net/" };
+  const raw = "https://app.host/s.m3u8";
+  const gw = "https://cdn.dramadizilerim.xyz/https/app.host/s.m3u8";
+  // A host whose status depends on which url is asked and whether origin is sent.
+  const host =
+    (statusFor: (isRaw: boolean, hasOrigin: boolean) => number) =>
+    async (url: string, init: RequestInit) => {
+      const hasOrigin = Boolean((init.headers as Record<string, string>)?.Referer);
+      return new Response(null, { status: statusFor(url === raw, hasOrigin) });
+    };
+
+  test("the app's own host, open to anyone, is played directly", async () => {
+    const chosen = await preferRaw(
+      raw,
+      gw,
+      origin,
+      host((isRaw) => (isRaw ? 200 : 429)),
+    );
+    expect(chosen).toEqual({ url: raw });
+  });
+
+  test("the app's host that wants the origin is played through our proxy", async () => {
+    const chosen = await preferRaw(
+      raw,
+      gw,
+      origin,
+      host((isRaw, hasOrigin) => (isRaw ? (hasOrigin ? 206 : 403) : 429)),
+    );
+    expect(chosen).toEqual({ url: raw, sendWith: origin });
+  });
+
+  test("the app's host refusing outright falls back to the gateway", async () => {
+    const chosen = await preferRaw(
+      raw,
+      gw,
+      origin,
+      host((isRaw) => (isRaw ? 403 : 206)),
+    );
+    expect(chosen).toEqual({ url: gw, sendWith: origin });
+  });
+
+  test("the app's host merely down falls back to the gateway", async () => {
+    // raw answers 429 (no verdict), so it is not ruled out - but the gateway is tried.
+    const chosen = await preferRaw(
+      raw,
+      gw,
+      origin,
+      host((isRaw) => (isRaw ? 429 : 206)),
+    );
+    expect(chosen).toEqual({ url: gw, sendWith: origin });
+  });
+
+  test("both hosts refusing outright is no source", async () => {
+    expect(
+      await preferRaw(
+        raw,
+        gw,
+        origin,
+        host(() => 403),
+      ),
+    ).toBeNull();
   });
 });
 
@@ -281,7 +396,9 @@ describe("dramatip key check", () => {
   });
 
   test("METHOD=NONE is not a key", async () => {
-    const { fetchImpl } = serving({ "https://h/a.m3u8": "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg0.ts\n" });
+    const { fetchImpl } = serving({
+      "https://h/a.m3u8": "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\nseg0.ts\n",
+    });
     expect(await checkKey("https://h/a.m3u8", {}, fetchImpl)).toBe("yes");
   });
 

@@ -71,6 +71,36 @@ export async function routeFor(
   return dressed === "yes" ? { via: "proxy", headers: origin } : { via: "none" };
 }
 
+/**
+ * Where to actually fetch a gateway-fronted (dramawave) stream from.
+ *
+ * dramatip's media gateway (cdn.dramadizilerim.xyz) fronts ShortTV and
+ * MyDramaWave, but it is not always up: on 2026-12-25 it began answering 429
+ * (Cloudflare error 1027 - the gateway owner's own plan limit) for everyone.
+ * So the app's own host [raw] is tried first, and the [gateway] is the
+ * fallback for apps whose host refuses a direct request.
+ *
+ *   raw answers unauthenticated  -> the player opens it itself (no proxy)
+ *   raw answers only with origin -> through our proxy, which sends origin
+ *   raw refuses, gateway not "no" -> through our proxy via the gateway
+ *   both refuse outright          -> null (this stream is not deliverable)
+ *
+ * Only a hard refusal ("no") rules a host out; a timeout/429/5xx is read as
+ * the benefit of the doubt, exactly as routeFor does.
+ */
+export async function preferRaw(
+  raw: string,
+  gateway: string,
+  origin: Record<string, string>,
+  fetchImpl: Fetch = fetch,
+): Promise<{ url: string; sendWith?: Record<string, string> } | null> {
+  if ((await checkDelivery(raw, {}, fetchImpl)) === "yes") return { url: raw };
+  if ((await checkDelivery(raw, origin, fetchImpl)) === "yes")
+    return { url: raw, sendWith: origin };
+  if ((await checkDelivery(gateway, origin, fetchImpl)) === "no") return null;
+  return { url: gateway, sendWith: origin };
+}
+
 // ─── The playlist's key ──────────────────────────────────────────────────────
 //
 // A playlist that loads is still not a stream when it is encrypted and its key

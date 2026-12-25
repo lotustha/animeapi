@@ -1,7 +1,7 @@
 import { Logger } from "../../../core/logger.js";
 import { proxifySource } from "../../../core/proxy.js";
 import { inc } from "../../../core/counters.js";
-import { checkDelivery, checkKey, routeFor } from "./delivers.js";
+import { checkKey, preferRaw, routeFor } from "./delivers.js";
 import type {
   DramaInfo,
   DramaSource,
@@ -28,6 +28,10 @@ import type { ChainEntry } from "./parse.js";
 import { dramatipFetch } from "./clearance.js";
 
 const EMPTY_PAGE: Paginated<DramatipCard> = { currentPage: 1, hasNextPage: false, results: [] };
+
+/** A stream a host delivered: the url to serve, and what our proxy must send
+ *  for it (absent when the player can open the url itself). */
+type Delivered = { url: string; sendWith?: Record<string, string> };
 
 /** A page fetch may not hang a caller: the site answers in about a second. */
 const PAGE_TIMEOUT_MS = 20_000;
@@ -207,7 +211,8 @@ export class Dramatip {
       signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
     });
     if (res.status === 404) return null;
-    if (res.status === 429 || res.status >= 500) throw new DramatipBusy(`${res.status} info ${slug}`);
+    if (res.status === 429 || res.status >= 500)
+      throw new DramatipBusy(`${res.status} info ${slug}`);
     if (!res.ok) throw new Error(`dramatip info failed (${res.status}): ${slug}`);
 
     const parsed = parseInfo(await res.text(), slug);
@@ -245,7 +250,8 @@ export class Dramatip {
       },
       signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
     });
-    if (res.status === 429 || res.status >= 500) throw new DramatipBusy(`${res.status} source ${slug}/${episode}`);
+    if (res.status === 429 || res.status >= 500)
+      throw new DramatipBusy(`${res.status} source ${slug}/${episode}`);
     if (!res.ok) throw new Error(`dramatip source failed (${res.status}): ${slug}/${episode}`);
     const body = (await res.json()) as { descriptor?: Descriptor | null };
     return body?.descriptor ?? null;
@@ -270,33 +276,34 @@ export class Dramatip {
     origin: Record<string, string>,
     slug: string,
     episode: number,
-  ): Promise<Record<string, string> | undefined | false> {
-    const sendWith = await this.reachable(play, origin, slug, episode);
-    if (sendWith === false || !play.isM3U8) return sendWith;
+  ): Promise<Delivered | false> {
+    const reached = await this.reachable(play, origin, slug, episode);
+    if (reached === false || !play.isM3U8) return reached;
     // The playlist loads; an encrypted one also needs its key (delivers.ts).
-    if ((await checkKey(play.url, sendWith ?? {})) === "no") {
+    if ((await checkKey(reached.url, reached.sendWith ?? {})) === "no") {
       inc("dramatip.refused.key");
-      Logger.warn(`dramatip: key refused for ${slug} ep ${episode} (${new URL(play.url).host})`);
+      Logger.warn(`dramatip: key refused for ${slug} ep ${episode} (${new URL(reached.url).host})`);
       return false;
     }
-    return sendWith;
+    return reached;
   }
 
-  /** Whether the link's host answers, and what it wants sent. */
+  /** The url whose host answers, and what our proxy must send for it. */
   private static async reachable(
     play: Playable,
     origin: Record<string, string>,
     slug: string,
     episode: number,
-  ): Promise<Record<string, string> | undefined | false> {
+  ): Promise<Delivered | false> {
     if (play.how === "origin-proxy") {
-      // The media proxy answers only dramatip's origin - when it answers.
-      if ((await checkDelivery(play.url, origin)) === "no") {
+      // The app's own host first; dramatip's media gateway is the fallback.
+      const chosen = await preferRaw(play.raw, play.url, origin);
+      if (!chosen) {
         inc("dramatip.refused.origin_proxy");
-        Logger.warn(`dramatip: media proxy refused ${slug} ep ${episode}`);
+        Logger.warn(`dramatip: no host delivered ${slug} ep ${episode}`);
         return false;
       }
-      return origin;
+      return chosen;
     }
     const route = await routeFor(play.url, origin);
     if (route.via === "none") {
@@ -306,9 +313,9 @@ export class Dramatip {
     }
     if (route.via === "proxy") {
       inc("dramatip.needs_referer");
-      return route.headers;
+      return { url: play.url, sendWith: route.headers };
     }
-    return undefined;
+    return { url: play.url };
   }
 
   static async watch(
@@ -332,22 +339,29 @@ export class Dramatip {
     }
     if (picked.picks.length === 0) {
       for (const why of picked.why) inc(`dramatip.unsupported.${why.replace(/[^a-z0-9]+/gi, "_")}`);
-      Logger.warn(`dramatip: no playable source for ${slug} ep ${episode} (${picked.why.join(", ")})`);
+      Logger.warn(
+        `dramatip: no playable source for ${slug} ep ${episode} (${picked.why.join(", ")})`,
+      );
       return null;
     }
 
     const origin = { Origin: DRAMATIP, Referer: `${DRAMATIP}/` };
 
     // The first entry whose host delivers; the next is tried when one refuses.
-    let chosen: { entry: ChainEntry; play: Playable; sendWith?: Record<string, string> } | null = null;
+    let chosen: {
+      entry: ChainEntry;
+      play: Playable;
+      url: string;
+      sendWith?: Record<string, string>;
+    } | null = null;
     for (const candidate of picked.picks) {
-      const sendWith = await this.deliverable(candidate.play, origin, slug, episode);
-      if (sendWith === false) continue;
-      chosen = { ...candidate, sendWith };
+      const delivered = await this.deliverable(candidate.play, origin, slug, episode);
+      if (delivered === false) continue;
+      chosen = { ...candidate, url: delivered.url, sendWith: delivered.sendWith };
       break;
     }
     if (!chosen) return null;
-    const { entry, play, sendWith } = chosen;
+    const { entry, play, url: playUrl, sendWith } = chosen;
 
     const sourceFor = (url: string, quality: string): DramaSource => ({
       url: proxifySource(url, sendWith, play.isM3U8),
@@ -356,7 +370,7 @@ export class Dramatip {
       proxied: true,
       directUrl: sendWith ? "" : url,
     });
-    const source = sourceFor(play.url, "default");
+    const source = sourceFor(playUrl, "default");
 
     // Other sizes of the same stream, when the app publishes them separately.
     const qualities: DramaSource[] = [];

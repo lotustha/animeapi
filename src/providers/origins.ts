@@ -31,6 +31,10 @@ export const toonstream = "https://toon-stream.site";
 export const animesalt = "https://animesalt.ac";
 export const animelok = "https://animelok.net";
 export const aniwaves = "https://aniwaves.ru";
+// German anime site (Laravel + Vite, behind ddos-guard — passes with a normal
+// browser UA). Series at /anime/<slug>, seasons /staffel-N, hoster rows carry a
+// Laravel-encrypted /r?t= play-url that 302s to VOE/Vidmoly/Doodstream/Filemoon.
+export const aniworld = "https://aniworld.to";
 
 export const anilist = "https://anilist.co";
 export const anilist_graphql = "https://graphql.anilist.co";

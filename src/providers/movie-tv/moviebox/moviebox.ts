@@ -23,6 +23,7 @@ import {
   type MovieBoxType,
 } from "./types.js";
 import { cleanResults, mergeSubtitles, sameCut } from "./scraper/clean.js";
+import { resolveStreams } from "./scraper/resolve.js";
 import {
   demoteAfricanRows,
   isAfricanRow,
@@ -650,7 +651,16 @@ export class MovieBox {
       Logger.warn(`moviebox: play ${id} S${se}E${ep} returned an unexpected shape`);
       return null;
     }
-    const streams = parsed.data.data?.streams ?? [];
+    let streams = parsed.data.data?.streams ?? [];
+    // Upstream hands non-browser clients a 23s placeholder (macdn.aoneroom.com)
+    // in place of the real stream (bcdnxw.hakunaymatata.com). When the top
+    // stream is that placeholder — or the list is empty — resolve the real
+    // signed URL with the headless browser (see scraper/resolve.ts); on failure
+    // we fall through to whatever upstream gave.
+    if (streams.length === 0 || !streams[0]?.url?.includes("hakunaymatata")) {
+      const resolved = await resolveStreams(id, subjectId, se, ep);
+      if (resolved && resolved.length > 0) streams = resolved as unknown as typeof streams;
+    }
     if (streams.length === 0) return null;
 
     const sources = streams

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { MovieBox } from "./moviebox.js";
 import { cleanResults, mergeSubtitles, sameCut } from "./scraper/clean.js";
+import {
+  demoteAfricanRows,
+  isAfricanRow,
+  regionCacheTag,
+  resolveRegion,
+  rowsForRegion,
+} from "./regions.js";
 import type { MovieBoxDub, MovieBoxInfo, MovieBoxItem, MovieBoxSubtitle } from "./types.js";
 
 const item = (over: Partial<MovieBoxItem>): MovieBoxItem => ({
@@ -70,6 +77,84 @@ describe("mergeSubtitles", () => {
       ["en", true],
       ["ar", true],
     ]);
+  });
+});
+
+describe("resolveRegion", () => {
+  it("maps the Nepal timezone offset (UTC+5:45) to South Asia, with the country", () => {
+    expect(resolveRegion({ tz: "345" })).toEqual({ group: "south-asia", country: "Nepal" });
+  });
+
+  it("maps India/Pakistan/Bangladesh offsets to South Asia without a country", () => {
+    for (const tz of ["330", "300", "360"]) {
+      expect(resolveRegion({ tz })).toEqual({ group: "south-asia" });
+    }
+  });
+
+  it("maps East and Southeast Asian offsets", () => {
+    expect(resolveRegion({ tz: "540" }).group).toBe("east-asia");
+    expect(resolveRegion({ tz: "420" }).group).toBe("southeast-asia");
+  });
+
+  it("falls back to the global default for an unmapped or missing offset", () => {
+    expect(resolveRegion({}).group).toBe("global");
+    expect(resolveRegion({ tz: "0" }).group).toBe("global");
+    expect(resolveRegion({ tz: "-480" }).group).toBe("global");
+  });
+
+  it("trusts an explicit region over a country or timezone", () => {
+    expect(resolveRegion({ region: "east-asia", country: "Nepal", tz: "345" }).group).toBe(
+      "east-asia",
+    );
+  });
+
+  it("resolves a country name when no region is given", () => {
+    expect(resolveRegion({ country: "China" }).group).toBe("east-asia");
+    expect(resolveRegion({ country: "Nigeria" }).group).toBe("africa");
+  });
+});
+
+describe("rowsForRegion / regionCacheTag", () => {
+  it("gives different first rows per region", () => {
+    const south = rowsForRegion({ group: "south-asia" });
+    const east = rowsForRegion({ group: "east-asia" });
+    expect(south[0].title).toBe("Bollywood");
+    expect(east[0].title).toBe("K-Drama");
+    expect(south[0].title).not.toBe(east[0].title);
+  });
+
+  it("leads a Nepal caller with Bollywood, then a Nepali row", () => {
+    const rows = rowsForRegion({ group: "south-asia", country: "Nepal" });
+    expect(rows[0].title).toBe("Bollywood");
+    expect(rows[1].title).toBe("Nepali Movies");
+  });
+
+  it("adds no rows for Africa (the upstream home is already African)", () => {
+    expect(rowsForRegion({ group: "africa" })).toHaveLength(0);
+  });
+
+  it("keeps the Bollywood-on-top default for unknown callers", () => {
+    expect(rowsForRegion({ group: "global" })[0].title).toBe("Bollywood");
+  });
+
+  it("keys the cache per region, with Nepal distinct inside South Asia", () => {
+    expect(regionCacheTag({ group: "south-asia" })).toBe("south-asia");
+    expect(regionCacheTag({ group: "south-asia", country: "Nepal" })).toBe("south-asia:nepal");
+    expect(regionCacheTag({ group: "east-asia" })).toBe("east-asia");
+  });
+
+  it("demotes Africa-market rows everywhere except Africa and the global default", () => {
+    expect(demoteAfricanRows({ group: "south-asia" })).toBe(true);
+    expect(demoteAfricanRows({ group: "east-asia" })).toBe(true);
+    expect(demoteAfricanRows({ group: "africa" })).toBe(false);
+    expect(demoteAfricanRows({ group: "global" })).toBe(false);
+  });
+
+  it("recognises Africa-market row titles without catching Bollywood", () => {
+    expect(
+      ["Nollywood Movie", "Bet+", "Must-watch Black Shows", "Yoruba"].every(isAfricanRow),
+    ).toBe(true);
+    expect(["Bollywood", "K-Drama", "Banner_Africa"].some(isAfricanRow)).toBe(false);
   });
 });
 

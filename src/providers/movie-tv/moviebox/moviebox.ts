@@ -24,6 +24,18 @@ import {
 } from "./types.js";
 import { cleanResults, mergeSubtitles, sameCut } from "./scraper/clean.js";
 import { resolveStreams } from "./scraper/resolve.js";
+import {
+  demoteAfricanRows,
+  isAfricanRow,
+  regionCacheTag,
+  regionCountries,
+  resolveRegion,
+  rowsForRegion,
+  type Region,
+  type RegionHint,
+} from "./regions.js";
+
+export { regionCacheTag, resolveRegion, type Region, type RegionHint };
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
@@ -155,13 +167,6 @@ const probing = new Map<string, Promise<ProbedSeason[]>>();
 
 const SEASON_RANGE = /\s+S\d+(?:-S\d+)?$/i;
 
-// Rows added to the top of /home, in order. Each is one of the site's browse
-// filters, the same list MovieBox's own "Categories" tiles open.
-const HOME_ROWS: { title: string; filter: MovieBoxFilter }[] = [
-  // themoviebox.xyz/web/film?type=/home/movieFilter&tabId=2&country=India&sort=Latest
-  { title: "Bollywood", filter: { type: "movie", country: "India", sort: "Latest" } },
-];
-
 export class MovieBox {
   /** Authenticated BFF call. Retries once with a fresh session if the token was refused. */
   private static async api(
@@ -207,7 +212,7 @@ export class MovieBox {
   /** `data` of a BFF call in MovieBox's own shape, or null on failure. */
   private static async raw(
     path: string,
-    init?: { method?: "GET" | "POST"; body?: unknown },
+    init?: { method?: "GET" | "POST"; body?: unknown; highRisk?: boolean },
   ): Promise<unknown> {
     const parsed = rawSchema.safeParse(await this.api(path, init));
     if (!parsed.success || parsed.data.code !== 0 || parsed.data.data == null) {
@@ -221,11 +226,6 @@ export class MovieBox {
   // keep the upstream's payloads verbatim so the client models never change.
 
   /**
-   * Home page rows (`operatingList`: banners, subject rails, …), with
-   * HOME_ROWS placed first after the banner. Added rows copy the shape of the
-   * site's own subject rows, so clients render them like any other.
-   */
-  /**
    * A site tab's rows (`operatingList`), the page behind /web/<tab>. Tab 2 is
    * Movie; tab 9 is the age-gated "midnight" (18+) tab.
    */
@@ -233,10 +233,13 @@ export class MovieBox {
     return this.raw(`/tab-operating?tabId=${tabId}&host=themoviebox.xyz`);
   }
 
-  static async home() {
+  static async home(hint: RegionHint = {}) {
+    const region = resolveRegion(hint);
+    const rowDefs = rowsForRegion(region);
+
     const [home, ...extra] = await Promise.all([
       this.raw("/home"),
-      ...HOME_ROWS.map((r) => this.filter(r.filter)),
+      ...rowDefs.map((r) => ("filter" in r ? this.filter(r.filter) : this.ranking(r.rankingId))),
     ]);
     const parsed = homeRowsSchema.safeParse(home);
     if (!parsed.success) return home;
@@ -246,8 +249,8 @@ export class MovieBox {
     const bannerAt = rows.findIndex((r) => r.type === "BANNER");
     const position = bannerAt >= 0 ? rows[bannerAt].position : 1;
 
-    const added = HOME_ROWS.flatMap((row, i) => {
-      const subjects = filterItemsSchema.safeParse(extra[i]).data?.items ?? [];
+    const added = rowDefs.flatMap((row, i) => {
+      const subjects = this.homeRowItems(extra[i]);
       if (!template || subjects.length === 0) return [];
       return [
         {
@@ -261,22 +264,58 @@ export class MovieBox {
           genreTopId: "",
           detailPath: "",
           // Where "see all" leads: GET /movie-tv/moviebox/filter with these facets.
-          filter: row.filter,
+          ...("filter" in row ? { filter: row.filter } : {}),
         },
       ];
     });
 
+    // Lead the hero with a title from this region, when the banner carries one.
+    if (bannerAt >= 0) this.floatRegionHero(rows[bannerAt], regionCountries(region));
     rows.splice(bannerAt + 1, 0, ...added);
+
+    // Sink the upstream's Africa-market rows below everything for other regions.
+    if (demoteAfricanRows(region)) {
+      const stay = rows.filter((r) => !isAfricanRow(r.title));
+      const sink = rows.filter((r) => isAfricanRow(r.title));
+      if (sink.length > 0) parsed.data.operatingList = [...stay, ...sink];
+    }
     return parsed.data;
+  }
+
+  /** The subjects of one added home row, from a filter (`items`) or ranking (`subjectList`). */
+  private static homeRowItems(data: unknown): unknown[] {
+    const items = filterItemsSchema.safeParse(data).data?.items;
+    if (Array.isArray(items)) return items;
+    const list = (data as { subjectList?: unknown })?.subjectList;
+    return Array.isArray(list) ? list : [];
+  }
+
+  /** Stable-sort a BANNER row's items so ones from `countries` come first. */
+  private static floatRegionHero(banner: unknown, countries: string[]) {
+    if (countries.length === 0) return;
+    const items = (banner as { banner?: { items?: unknown[] } })?.banner?.items;
+    if (!Array.isArray(items) || items.length < 2) return;
+    const local = (it: unknown) => {
+      const c = (it as { subject?: { countryName?: string } })?.subject?.countryName;
+      return typeof c === "string" && countries.includes(c.toLowerCase());
+    };
+    const front = items.filter(local);
+    if (front.length === 0 || front.length === items.length) return;
+    items.splice(0, items.length, ...front, ...items.filter((it) => !local(it)));
   }
 
   /**
    * One page of the site's movie/TV browse filter (`pager`, `items`), the page
    * behind /web/film?type=/home/movieFilter. Pages are 1-based.
    */
-  static filter(f: MovieBoxFilter, page = 1, perPage = 24) {
-    return this.raw("/subject/filter", {
+  static async filter(f: MovieBoxFilter, page = 1, perPage = 24) {
+    // X-No-High-Risk-Restrict (highRisk) tells the BFF to include "high risk"
+    // titles — new/in-cinema releases — the site itself shows but which the BFF
+    // otherwise hides from every list. Their /detail 404s, so their cards are
+    // remembered here to build a detail from (as search does).
+    const data = await this.raw("/subject/filter", {
       method: "POST",
+      highRisk: true,
       body: {
         page,
         perPage,
@@ -288,6 +327,18 @@ export class MovieBox {
         sort: f.sort || "Latest",
       },
     });
+    this.rememberHighRiskIn((data as { items?: unknown })?.items);
+    return data;
+  }
+
+  /** Remember the high-risk cards in a list of raw subjects, so /detail can rebuild them. */
+  private static rememberHighRiskIn(items: unknown) {
+    if (!Array.isArray(items)) return;
+    for (const raw of items) {
+      if ((raw as { webHighRisk?: unknown })?.webHighRisk !== true) continue;
+      const parsed = subjectSchema.safeParse(raw);
+      if (parsed.success) rememberHighRisk(parsed.data);
+    }
   }
 
   /** One ranking list (`title`, `subjectList`, `pager`). Pages are 1-based. */
@@ -476,9 +527,9 @@ export class MovieBox {
    * show a poster. Terms with no result are dropped.
    */
   static async topSearches() {
-    const raw = (await this.raw("/subject/everyone-search")) as
-      | { everyoneSearch?: { title?: string }[] }
-      | null;
+    const raw = (await this.raw("/subject/everyone-search")) as {
+      everyoneSearch?: { title?: string }[];
+    } | null;
     const terms = (raw?.everyoneSearch ?? [])
       .map((e) => (e?.title ?? "").trim())
       .filter((t) => t.length > 0);

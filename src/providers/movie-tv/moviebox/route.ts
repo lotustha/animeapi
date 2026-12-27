@@ -1,6 +1,6 @@
 import { Elysia, t } from "elysia";
 import { Cache } from "../../../core/cache.js";
-import { MovieBox } from "./moviebox.js";
+import { MovieBox, regionCacheTag, resolveRegion } from "./moviebox.js";
 import type { MovieBoxInfo } from "./types.js";
 
 const prefix = "/movie-tv/moviebox";
@@ -42,10 +42,13 @@ export const movieBoxRoutes = new Elysia({ prefix: "/moviebox" })
       prefix + "/watch/{id}                      → movie",
       prefix + "/watch/{id}?season=1&episode=1   → tv episode",
       prefix + "/watch/{id}?audio=hi              → a dub (langCode from info.dubs)",
-      prefix + "/home                             → raw home rows (Bollywood first)",
-      prefix + "/tab/{tabId}                      → raw rows of a site tab (2 movie, 9 midnight 18+)",
+      prefix +
+        "/home?tz=345                       → region-aware home rows (tz = device UTC offset in minutes; or ?region=/?country=)",
+      prefix +
+        "/tab/{tabId}                      → raw rows of a site tab (2 movie, 9 midnight 18+)",
       prefix + "/midnight                         → raw rows of the 18+ tab",
-      prefix + "/top-searches                     → what people search now, each with its top result",
+      prefix +
+        "/top-searches                     → what people search now, each with its top result",
       prefix + "/filter?type=movie&country=India&sort=Latest&page=1 → raw browse filter",
       prefix + "/ranking/{id}?page=1&perPage=24   → raw ranking list",
       prefix + "/detail/{subjectId}               → raw detail",
@@ -54,8 +57,17 @@ export const movieBoxRoutes = new Elysia({ prefix: "/moviebox" })
   }))
 
   // ─── Raw MovieBox payloads ─────────────────────────────────────────────────
-  .get("/home", async ({ status }) => {
-    const data = await cachedRaw("moviebox:home:v2", 1800, () => MovieBox.home());
+  // Region-aware: the app sends its device timezone offset (?tz=, minutes east
+  // of UTC) or an explicit ?region=/?country=, and the home feed leads with
+  // that region's rows. Unknown callers get the long-standing default.
+  .get("/home", async ({ query, status }) => {
+    const hint = {
+      region: query?.region as string | undefined,
+      country: query?.country as string | undefined,
+      tz: query?.tz as string | undefined,
+    };
+    const key = `moviebox:home:v3:${regionCacheTag(resolveRegion(hint))}`;
+    const data = await cachedRaw(key, 1800, () => MovieBox.home(hint));
     return data ?? status(502, { message: "Home unavailable" });
   })
 

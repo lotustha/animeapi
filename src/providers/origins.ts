@@ -2,10 +2,7 @@ export const animepahe = "https://animepahe.pw";
 // www3.anikai.cc is dead (timeout since mid-2026). animekai.be is a functional
 // clone with the same AJAX API structure (/watch/{slug}/ep/{num}/sources).
 export const animekai = "https://animekai.be";
-export const ANIMEKAI_MIRRORS = [
-  "https://animekai.be",
-  "https://animekai.to",
-] as const;
+export const ANIMEKAI_MIRRORS = ["https://animekai.be", "https://animekai.to"] as const;
 export const anigo = "https://anigo.to";
 export const hianime = "https://hianime.at";
 export const anizen = "https://anizen.tr";
@@ -66,11 +63,11 @@ export const nartodrama_edge = "https://edge.narto-drama.com";
 // requires Referer: https://www.shortspod.com/ or returns 403.
 export const shortspod = "https://www.shortspod.com";
 export const shortspod_cdn = "https://img18.shortspod.com";
-// MovieBox web front-end and its aoneroom BFF. The play endpoint only returns
-// streams when the Referer is `${moviebox}/movies/<detailPath>`, and the video
-// CDN 429s without a moviebox Referer.
-export const moviebox = "https://themoviebox.xyz";
-export const moviebox_api = "https://h5-api.aoneroom.com/wefeed-h5api-bff";
+// HDPlay4u: custom, IMDb-id-keyed movie/TV site. Movies at /watch/<imdbId>,
+// series at /series/<imdbId> (302s to the current episode). Search/browse come
+// from /api/search.php as JSON; the playable master.m3u8 is sealed and resolved
+// with the headless browser. Its stream CDN 403s without an hdplay4u Referer.
+export const hdplay4u = "https://hdplay4u.net";
 export const tidal = "https://api.tidal.com/v1";
 // Moj (ShareChat) short video. The API takes a guest account that the web
 // client creates with POST /signUp; videos on cdn-moj-g need no auth.

@@ -7,7 +7,7 @@ import { nartoDramaRoutes } from "./nartodrama/route.js";
 import { shortspodRoutes } from "./shortspod/route.js";
 import { dramatipRoutes } from "./dramatip/route.js";
 import { nartodramasRoutes } from "./nartodramas/route.js";
-import { movieBoxRoutes } from "./moviebox/route.js";
+import { hdplay4uRoutes } from "./hdplay4u/route.js";
 
 export const movieTvRoutes = new Elysia({ prefix: "/movie-tv" })
   .use(primesrcRoutes)
@@ -18,7 +18,7 @@ export const movieTvRoutes = new Elysia({ prefix: "/movie-tv" })
   .use(shortspodRoutes)
   .use(dramatipRoutes)
   .use(nartodramasRoutes)
-  .use(movieBoxRoutes)
+  .use(hdplay4uRoutes)
 
   // ─── Overview Endpoint ────────────────────────────────────────────────────────
   .get(
@@ -26,7 +26,17 @@ export const movieTvRoutes = new Elysia({ prefix: "/movie-tv" })
     () => ({
       service: "movie-tv",
       description: "Unified Movie & TV API — provider-isolated route architecture",
-      providers: ["primesrc", "yflix", "himovies", "flixhq", "nartodrama", "shortspod", "dramatip", "nartodramas", "moviebox"],
+      providers: [
+        "primesrc",
+        "yflix",
+        "himovies",
+        "flixhq",
+        "nartodrama",
+        "shortspod",
+        "dramatip",
+        "nartodramas",
+        "hdplay4u",
+      ],
       endpoints: {
         primesrc: [
           "GET /movie-tv/primesrc/movie/:tmdbid   → Get movie sources",
@@ -80,16 +90,11 @@ export const movieTvRoutes = new Elysia({ prefix: "/movie-tv" })
           "GET /movie-tv/shortspod/info/:id            → Series info & episode list (from NdPlayMvData)",
           "GET /movie-tv/shortspod/watch/:id/:episode  → Direct MP4 stream (Referer-gated CDN)",
         ],
-        moviebox: [
-          "GET /movie-tv/moviebox/trending?page=1    → Trending movies & TV",
-          "GET /movie-tv/moviebox/search/:query?type=all|movie|tv → Search",
-          "GET /movie-tv/moviebox/info/:id           → Title info, seasons, dubs, cast",
-          "GET /movie-tv/moviebox/watch/:id?season=&episode=&audio= → MP4 sources, subtitles, audio tracks",
-          "GET /movie-tv/moviebox/home                → Raw home rows (Bollywood first)",
-          "GET /movie-tv/moviebox/filter?type=&country=&genre=&classify=&year=&sort=&page= → Raw browse filter",
-          "GET /movie-tv/moviebox/ranking/:id?page=&perPage= → Raw ranking list",
-          "GET /movie-tv/moviebox/detail/:subjectId   → Raw detail",
-          "GET /movie-tv/moviebox/suggest/:query      → Raw search suggestions",
+        hdplay4u: [
+          "GET /movie-tv/hdplay4u/search/:query?page=1&type=all|movie|tv → Search",
+          "GET /movie-tv/hdplay4u/browse?type=&genre=&industry=&lang=&tag=&page=1 → Browse / filter",
+          "GET /movie-tv/hdplay4u/info/:id           → Title info & seasons (id = IMDb id)",
+          "GET /movie-tv/hdplay4u/watch/:id?season=&episode= → HLS sources & subtitles",
         ],
       },
     }),

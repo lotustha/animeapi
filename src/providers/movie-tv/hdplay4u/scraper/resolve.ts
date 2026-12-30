@@ -10,16 +10,19 @@ import { Logger } from "../../../../core/logger.js";
  * the `k` object on /…?part=1 (`{v,s,c,m,b}`: a base64 ciphertext `b`, salt `s`
  * and PBKDF2 iteration count `m`, keyed by the page's static
  * `__PA_SEAL_KEY__`) — which the site's own, heavily obfuscated player.js
- * decrypts client-side to a signed `master.m3u8`. Replicating that decryption
- * in a plain fetch is brittle (the scheme is versioned, `v:2`), so instead we
- * load the watch page in the app's shared puppeteer-real-browser, let the
- * player run, and capture the `.m3u8` request it makes.
+ * decrypts client-side with `window.__PA_UNSEAL__` and writes into
+ * `window.__PA_PLAY__.streams[0].m3u8_url`. Replicating that decryption in a
+ * plain fetch is brittle (the scheme is versioned, `v:2`), so instead we load
+ * the watch page in the app's shared puppeteer-real-browser, let the player
+ * decrypt, and read the resolved URL straight off `__PA_PLAY__`.
  *
- * The captured playlist URL is signed and short-lived, so it is cached only
- * until it expires (capped 6h) and Chrome runs only on a cache miss. The browser
- * is shared across resolves, serialized to one context at a time, and closed
- * after an idle period so it leaves no resident footprint between viewings.
- * This mirrors the MovieBox resolver.
+ * Note the resolved URL is deliberately disguised — a rotating CDN host and a
+ * `.css` (or other) extension under `/range/`, not a `.m3u8` — so it cannot be
+ * recognised by extension; it is whatever the player ends up with. It is signed
+ * and short-lived, so it is cached only until it expires (capped 6h) and Chrome
+ * runs only on a cache miss. The browser is shared across resolves, serialized
+ * to one context at a time, and closed after an idle period so it leaves no
+ * resident footprint between viewings. This mirrors the MovieBox resolver.
  */
 
 export interface ResolvedStream {
@@ -69,46 +72,56 @@ function ttlFromUrl(url: string): number {
   // Signed CDN URLs carry the expiry as a 10-digit unix stamp in a query param
   // (e.g. `expires=`, `e=`, `t=`). Use the first one found; fall back otherwise.
   const m = url.match(/[?&](?:expires|exp|e|t)=(\d{10})\b/);
-  if (!m) return 1800;
+  // No parseable stamp (the disguised /range/ URLs carry none): cache only
+  // briefly, since the signed token can rot well before any 6h cap.
+  if (!m) return 600;
   const secs = Number(m[1]) - Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(secs)) return 1800;
+  if (!Number.isFinite(secs)) return 600;
   return Math.max(TTL_FLOOR, Math.min(TTL_CAP, secs));
 }
 
-// A master/variant playlist, not a thumbnail VTT or a sprite. The player fetches
-// the master first; it is the one we want.
-const isPlaylist = (u: string) => /\.m3u8(\?|$)/i.test(u);
-// A real subtitle track, not the scrubber-thumbnail VTT (which lives under a
-// /thumbs/ path or is named *thumbs*).
-const isSubtitle = (u: string) => /\.vtt(\?|$)/i.test(u) && !/thumb/i.test(u);
+// Read, in the page, the stream the player decrypted: the first non-empty of
+// __PA_PLAY__.streams[].m3u8_url (movies and series episodes) or item.video_url
+// (the legacy field some pages fill). Also collect any subtitle tracks the page
+// exposes. Runs in the browser, so it stays plain JS with no imports.
+const READ_PLAY = `(() => {
+  const p = window.__PA_PLAY__;
+  if (!p) return null;
+  let url = "";
+  const streams = Array.isArray(p.streams) ? p.streams : [];
+  for (const s of streams) { if (s && s.m3u8_url) { url = s.m3u8_url; break; } }
+  if (!url && p.item && p.item.video_url) url = p.item.video_url;
+  if (!url && p.movie && p.movie.video_url) url = p.movie.video_url;
+  if (!url) return null;
+  const subs = [];
+  const tracks = (p.item && p.item.subtitles) || p.subtitles || p.tracks || [];
+  if (Array.isArray(tracks)) {
+    for (const t of tracks) {
+      const su = t && (t.url || t.src || t.file);
+      if (su) subs.push({ url: su, lang: (t.code || t.lang || t.srclang || "und"), label: (t.label || t.name || t.code || "und") });
+    }
+  }
+  return { url, subs };
+})()`;
 
 async function resolveOnce(watchUrl: string): Promise<ResolvedStream | null> {
   const b = await getBrowser();
   const ctx = await b.createBrowserContext();
   const page = await ctx.newPage();
-  let m3u8: string | null = null;
-  const subs = new Map<string, { url: string; lang: string; label: string }>();
+  let result: { url: string; subs: { url: string; lang: string; label: string }[] } | null = null;
   try {
-    page.on("response", (res: { url(): string }) => {
-      const u = res.url();
-      if (!m3u8 && isPlaylist(u)) m3u8 = u;
-      else if (isSubtitle(u) && !subs.has(u)) {
-        // Guess a language code from the URL path (…/en.vtt, …/sub_hi.vtt);
-        // players treat it as a label, so an unknown one is harmless.
-        const code = u.match(/[_/-]([a-z]{2,3})\.vtt/i)?.[1]?.toLowerCase() ?? "und";
-        subs.set(u, { url: u, lang: code, label: code });
-      }
-    });
     await page.goto(watchUrl, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
     const deadline = Date.now() + CAPTURE_TIMEOUT_MS;
-    while (!m3u8 && Date.now() < deadline) {
+    while (!result && Date.now() < deadline) {
+      result = (await page.evaluate(READ_PLAY).catch(() => null)) as typeof result;
+      if (result) break;
       await new Promise((r) => setTimeout(r, 300));
     }
   } finally {
     await ctx.close().catch(() => {});
   }
-  if (!m3u8) return null;
-  return { m3u8, subtitles: [...subs.values()] };
+  if (!result) return null;
+  return { m3u8: result.url, subtitles: result.subs };
 }
 
 /**
